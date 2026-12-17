@@ -20,6 +20,7 @@ import {
   Send,
   ShieldCheck,
   Users,
+  Building2,
 } from 'lucide-react';
 import { useAdmin } from '@/context/admin-context';
 import { StaffRole } from '@/types/admin';
@@ -60,6 +61,12 @@ export function AdminLayoutShell({ children }: { children: React.ReactNode }) {
       href: '/orders',
       icon: ShoppingBag,
       badge: pendingOrdersCount > 0 ? `${pendingOrdersCount}` : undefined,
+    },
+    {
+      name: 'Reselling Hub',
+      href: '/reselling',
+      icon: Building2,
+      allowedRoles: ['SUPER_ADMIN', 'FULFILLMENT_OPERATOR', 'FINANCE_OFFICER'],
     },
     {
       name: 'Customer Intelligence',

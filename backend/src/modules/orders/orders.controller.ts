@@ -26,6 +26,7 @@ import { DispatchDocsService } from './services/dispatch-docs.service';
 import { RtoReturnsService } from './services/rto-returns.service';
 import { CreateManualOrderDto } from './dto/create-manual-order.dto';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto';
+import { UpdateResellerDispatchDto } from './dto/update-reseller-dispatch.dto';
 import { LogCallVerificationDto } from './dto/log-call-verification.dto';
 import { ListOrdersQueryDto } from './dto/list-orders-query.dto';
 import { ExportManifestDto, ManifestExportFormat } from './dto/export-manifest.dto';
@@ -177,6 +178,45 @@ export class OrdersController {
     @CurrentUser() user: AuthUser,
   ) {
     return this.ordersService.updateOrderStatus(id, dto, user?.userId);
+  }
+
+  @Patch('admin/orders/:id/reseller')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(
+    UserRole.SUPER_ADMIN,
+    UserRole.SUPPORT_AGENT,
+    UserRole.FULFILLMENT_OPERATOR,
+    UserRole.FINANCE_OFFICER,
+  )
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Assign or update Reseller / Importer Dropship fulfillment details',
+  })
+  async updateResellerDispatch(
+    @Param('id') id: string,
+    @Body() dto: UpdateResellerDispatchDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.ordersService.updateResellerDispatch(id, dto, user?.userId);
+  }
+
+  @Patch('admin/orders/:id/reseller/settlement')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(
+    UserRole.SUPER_ADMIN,
+    UserRole.FINANCE_OFFICER,
+    UserRole.FULFILLMENT_OPERATOR,
+  )
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Update Reseller supplier payout settlement status',
+  })
+  async updateResellerSettlement(
+    @Param('id') id: string,
+    @Body('settlementStatus') settlementStatus: string,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.ordersService.updateResellerSettlement(id, settlementStatus, user?.userId);
   }
 
   @Post('admin/orders/:id/call-verification')

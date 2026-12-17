@@ -14,6 +14,7 @@ export class OrderStateMachine {
     [OrderStatus.CONFIRMED]: [
       OrderStatus.PACKED,
       OrderStatus.BOOKED,
+      OrderStatus.SHIPPED,
       OrderStatus.CANCELLED,
     ],
     [OrderStatus.PACKED]: [

@@ -25,7 +25,7 @@ export default function AdminOverviewPage() {
   const inTransitOrders = orders.filter((o) => o.status === 'SHIPPED');
 
   const totalDeliveredRevenue = orders
-    .filter((o) => o.status === 'DELIVERED')
+    .filter((o) => o.status === 'DELIVERED' && o.fulfillmentChannel !== 'RESELLER')
     .reduce((sum, o) => sum + o.totalAmount, 0);
 
   return (

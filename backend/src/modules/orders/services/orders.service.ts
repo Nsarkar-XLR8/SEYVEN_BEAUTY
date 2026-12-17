@@ -13,6 +13,7 @@ import { PhoneUtils } from '../../../common/utils/phone.utils';
 import { OrderStateMachine } from '../state-machine/order-state-machine';
 import { CreateManualOrderDto } from '../dto/create-manual-order.dto';
 import { UpdateOrderStatusDto } from '../dto/update-order-status.dto';
+import { UpdateResellerDispatchDto } from '../dto/update-reseller-dispatch.dto';
 import { LogCallVerificationDto } from '../dto/log-call-verification.dto';
 import { ListOrdersQueryDto } from '../dto/list-orders-query.dto';
 import { AuthUser } from '../../auth/decorators/current-user.decorator';
@@ -612,9 +613,21 @@ export class OrdersService {
 
           if (dto.trackingCode) {
             updateData.trackingCode = dto.trackingCode;
+            if (!dto.courierBookingId && !order.courierBookingId) {
+              updateData.courierBookingId = dto.trackingCode;
+            }
           }
           if (dto.courierBookingId) {
             updateData.courierBookingId = dto.courierBookingId;
+          }
+
+          if (order.fulfillmentChannel === 'RESELLER') {
+            if (dto.status === OrderStatus.DELIVERED && order.supplierSettlementStatus !== 'SETTLED') {
+              updateData.supplierSettlementStatus = 'RECEIVABLE';
+            } else if (dto.status === OrderStatus.RETURNED || dto.status === OrderStatus.CANCELLED) {
+              updateData.supplierSettlementStatus = 'RTO_LOSS';
+              updateData.resellerProfitBdt = 0;
+            }
           }
 
           const updatedOrder = await tx.order.update({
@@ -651,6 +664,142 @@ export class OrdersService {
       if (err instanceof BadRequestException || err instanceof NotFoundException) throw err;
       throw new BadRequestException(`Failed to update order status: ${(err as any)?.message}`);
     }
+  }
+
+  /**
+   * Link or update Reseller / Importer Dropship fulfillment details (e.g. Azan Wholesale)
+   * without touching In-House InventoryLots or breaking standard In-House logic.
+   */
+  async updateResellerDispatch(orderId: string, dto: UpdateResellerDispatchDto, staffUserId?: string) {
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId);
+    const order = await this.prisma.order.findFirst({
+      where: isUuid ? { id: orderId } : { orderNumber: orderId },
+    });
+
+    if (!order) {
+      throw new NotFoundException(`Order with ID '${orderId}' not found`);
+    }
+
+    const productCost = Number(dto.supplierProductCostBdt || 0);
+    const deliveryFee = Number(dto.supplierDeliveryFeeBdt || 0);
+    const packagingFee = Number(dto.supplierPackagingFeeBdt || 0);
+    const totalSupplierCost = productCost + deliveryFee + packagingFee;
+    const customerCollectible = Number(order.totalPayableBdt || 0);
+    const netProfit = customerCollectible - totalSupplierCost;
+
+    const cleanTracking = dto.trackingCode?.trim() || undefined;
+    const canAutoShip =
+      cleanTracking &&
+      (order.status === OrderStatus.PLACED ||
+        order.status === OrderStatus.CONFIRMED ||
+        order.status === OrderStatus.PACKED);
+    const nextStatus = canAutoShip ? OrderStatus.SHIPPED : order.status;
+
+    const resolvedSettlement =
+      dto.supplierSettlementStatus ||
+      (nextStatus === OrderStatus.DELIVERED
+        ? 'RECEIVABLE'
+        : nextStatus === OrderStatus.RETURNED || nextStatus === OrderStatus.CANCELLED
+        ? 'RTO_LOSS'
+        : 'PENDING');
+
+    return await this.prisma.$transaction(async (tx) => {
+      const updatedOrder = await tx.order.update({
+        where: { id: order.id },
+        data: {
+          fulfillmentChannel: 'RESELLER',
+          supplierName: dto.supplierName.trim(),
+          supplierOrderRef: dto.supplierOrderRef?.trim() || null,
+          supplierProductCostBdt: productCost,
+          supplierDeliveryFeeBdt: deliveryFee,
+          supplierPackagingFeeBdt: packagingFee,
+          resellerProfitBdt: resolvedSettlement === 'RTO_LOSS' ? 0 : netProfit,
+          supplierSettlementStatus: resolvedSettlement,
+          status: nextStatus,
+          ...(cleanTracking
+            ? {
+                trackingCode: cleanTracking,
+                courierBookingId: order.courierBookingId || cleanTracking,
+              }
+            : {}),
+        },
+      });
+
+      await tx.orderAuditLog.create({
+        data: {
+          id: uuidv4(),
+          orderId: order.id,
+          staffUserId: staffUserId || null,
+          action: 'RESELLER_DISPATCH',
+          previousStatus: order.status,
+          newStatus: nextStatus,
+          reason: `Reseller dispatch via ${dto.supplierName} (Cost: ${totalSupplierCost} BDT, Profit: ${netProfit} BDT)`,
+          metadata: {
+            supplierName: dto.supplierName,
+            supplierOrderRef: dto.supplierOrderRef || null,
+            totalSupplierCost,
+            netProfit,
+            trackingCode: cleanTracking || null,
+          },
+        },
+      });
+
+      return {
+        ...updatedOrder,
+        supplierProductCostBdt: Number(updatedOrder.supplierProductCostBdt ?? 0),
+        supplierDeliveryFeeBdt: Number(updatedOrder.supplierDeliveryFeeBdt ?? 0),
+        supplierPackagingFeeBdt: Number(updatedOrder.supplierPackagingFeeBdt ?? 0),
+        resellerProfitBdt: Number(updatedOrder.resellerProfitBdt ?? 0),
+      };
+    });
+  }
+
+  /**
+   * Update Reseller settlement status (PENDING -> RECEIVABLE -> SETTLED / RTO_LOSS)
+   */
+  async updateResellerSettlement(orderId: string, settlementStatus: string, staffUserId?: string) {
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId);
+    const order = await this.prisma.order.findFirst({
+      where: isUuid ? { id: orderId } : { orderNumber: orderId },
+    });
+
+    if (!order) {
+      throw new NotFoundException(`Order with ID '${orderId}' not found`);
+    }
+
+    const allowed = ['PENDING', 'RECEIVABLE', 'SETTLED', 'RTO_LOSS'];
+    const normalized = settlementStatus.toUpperCase().trim();
+    if (!allowed.includes(normalized)) {
+      throw new BadRequestException(`Invalid settlement status: ${settlementStatus}`);
+    }
+
+    const updatedOrder = await this.prisma.order.update({
+      where: { id: order.id },
+      data: {
+        supplierSettlementStatus: normalized,
+        ...(normalized === 'RTO_LOSS' ? { resellerProfitBdt: 0 } : {}),
+      },
+    });
+
+    await this.prisma.orderAuditLog.create({
+      data: {
+        id: uuidv4(),
+        orderId: order.id,
+        staffUserId: staffUserId || null,
+        action: 'RESELLER_SETTLEMENT',
+        previousStatus: order.status,
+        newStatus: order.status,
+        reason: `Supplier settlement marked as ${normalized}`,
+      },
+    });
+
+    return {
+      ...updatedOrder,
+      supplierProductCostBdt: Number(updatedOrder.supplierProductCostBdt ?? 0),
+      supplierDeliveryFeeBdt: Number(updatedOrder.supplierDeliveryFeeBdt ?? 0),
+      supplierPackagingFeeBdt: Number(updatedOrder.supplierPackagingFeeBdt ?? 0),
+      resellerProfitBdt: Number(updatedOrder.resellerProfitBdt ?? 0),
+    };
   }
 
   /**
@@ -881,6 +1030,14 @@ export class OrdersService {
           subtotal: Number(o.subtotalBdt || 0),
           discount: Number(o.discountBdt || 0),
           advancePaid: Number(o.advancePaidBdt || 0),
+          fulfillmentChannel: (o as any).fulfillmentChannel || 'IN_HOUSE',
+          supplierName: (o as any).supplierName || null,
+          supplierOrderRef: (o as any).supplierOrderRef || null,
+          supplierProductCostBdt: (o as any).supplierProductCostBdt != null ? Number((o as any).supplierProductCostBdt) : null,
+          supplierDeliveryFeeBdt: (o as any).supplierDeliveryFeeBdt != null ? Number((o as any).supplierDeliveryFeeBdt) : null,
+          supplierPackagingFeeBdt: (o as any).supplierPackagingFeeBdt != null ? Number((o as any).supplierPackagingFeeBdt) : null,
+          resellerProfitBdt: (o as any).resellerProfitBdt != null ? Number((o as any).resellerProfitBdt) : null,
+          supplierSettlementStatus: (o as any).supplierSettlementStatus || null,
           paymentMethod: 'COD',
           codVerification: (addr?.fraudAnalysis?.riskLevel === 'HIGH_RISK')
             ? 'FLAGGED'

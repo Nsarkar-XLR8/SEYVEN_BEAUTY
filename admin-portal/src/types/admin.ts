@@ -85,6 +85,14 @@ export interface AdminOrder {
   parentOrderId?: string;
   isReplacement?: boolean;
   defectReason?: string;
+  fulfillmentChannel?: 'IN_HOUSE' | 'RESELLER';
+  supplierName?: string | null;
+  supplierOrderRef?: string | null;
+  supplierProductCostBdt?: number | null;
+  supplierDeliveryFeeBdt?: number | null;
+  supplierPackagingFeeBdt?: number | null;
+  resellerProfitBdt?: number | null;
+  supplierSettlementStatus?: 'PENDING' | 'RECEIVABLE' | 'SETTLED' | 'RTO_LOSS' | null;
   createdAt: string;
   updatedAt: string;
 }

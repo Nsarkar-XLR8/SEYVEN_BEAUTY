@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import {
   ShoppingBag,
@@ -29,6 +29,8 @@ import {
   Check,
   RotateCcw,
   Gift,
+  Building2,
+  Copy,
 } from 'lucide-react';
 import { useAdmin } from '@/context/admin-context';
 import { AdminOrder, OrderStatus, CODVerificationStatus } from '@/types/admin';
@@ -37,9 +39,10 @@ import { ManualOrderModal } from '@/components/orders/manual-order-modal';
 import { ReplacementOrderModal } from '@/components/orders/replacement-order-modal';
 
 export default function AdminOrdersDeskPage() {
-  const { orders, updateOrderStatus, updateCODVerification, assignCourier, deleteOrder, refreshOrders, isSyncingOrders } = useAdmin();
+  const { orders, updateOrderStatus, saveResellerDispatch, updateCODVerification, assignCourier, deleteOrder, refreshOrders, isSyncingOrders } = useAdmin();
 
   const [selectedStatus, setSelectedStatus] = useState<string>('ALL');
+  const [fulfillmentFilter, setFulfillmentFilter] = useState<'ALL' | 'IN_HOUSE' | 'RESELLER'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedOrder, setSelectedOrder] = useState<AdminOrder | null>(null);
   const [isManualOrderOpen, setIsManualOrderOpen] = useState(false);
@@ -57,6 +60,30 @@ export default function AdminOrdersDeskPage() {
   const [isEditingConsignment, setIsEditingConsignment] = useState(false);
   const [editConsignmentId, setEditConsignmentId] = useState('');
   const [editCourier, setEditCourier] = useState<'Pathao' | 'Steadfast'>('Pathao');
+  const [isSavingConsignment, setIsSavingConsignment] = useState(false);
+
+  // Reseller / Importer Dropship Dispatch State
+  const [isResellerOpen, setIsResellerOpen] = useState(false);
+  const [resellerSupplier, setResellerSupplier] = useState('Azan Wholesale');
+  const [resellerRef, setResellerRef] = useState('');
+  const [resellerProductCost, setResellerProductCost] = useState('');
+  const [resellerDeliveryFee, setResellerDeliveryFee] = useState('80');
+  const [resellerPackagingFee, setResellerPackagingFee] = useState('15');
+  const [resellerTrackingCode, setResellerTrackingCode] = useState('');
+  const [isSavingReseller, setIsSavingReseller] = useState(false);
+  const [copiedForSupplier, setCopiedForSupplier] = useState(false);
+
+  useEffect(() => {
+    setIsResellerOpen(false);
+    setIsEditingConsignment(false);
+  }, [selectedOrder?.id]);
+
+  const knownSuppliers = Array.from(
+    new Set([
+      'Azan Wholesale',
+      ...orders.map((o) => o.supplierName).filter((s): s is string => Boolean(s && s.trim())),
+    ]),
+  );
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -111,7 +138,7 @@ export default function AdminOrdersDeskPage() {
     }
   };
 
-  const handleSaveConsignment = (order: AdminOrder) => {
+  const handleSaveConsignment = async (order: AdminOrder) => {
     const trimmed = editConsignmentId.trim();
     if (!trimmed) {
       setIsEditingConsignment(false);
@@ -119,24 +146,116 @@ export default function AdminOrdersDeskPage() {
     }
     const nextStatus = order.status === 'PACKED' || order.status === 'CONFIRMED' ? 'SHIPPED' : order.status;
     const trackingUrl = editCourier === 'Steadfast'
-      ? `https://steadfast.com.bd/tracking/${trimmed}`
+      ? `https://steadfast.com.bd/t/${trimmed}`
       : `https://merchant.pathao.com/tracking?consignment_id=${trimmed}`;
 
-    updateOrderStatus(order.id, nextStatus, `Consignment ID attached: ${trimmed}`, trimmed, editCourier);
-    setSelectedOrder((prev) =>
-      prev && prev.id === order.id
-        ? {
-            ...prev,
-            status: nextStatus,
-            courier: editCourier,
-            consignmentId: trimmed,
-            courierTrackingUrl: trackingUrl,
-          }
-        : prev
-    );
-    showToast(`✓ Consignment #${trimmed} saved for ${order.id}.`);
-    setIsEditingConsignment(false);
-    setEditConsignmentId('');
+    setIsSavingConsignment(true);
+    try {
+      const res = await updateOrderStatus(order.id, nextStatus, `Consignment ID attached: ${trimmed}`, trimmed, editCourier);
+      if (!res.success) {
+        showToast(`⚠️ Failed to save Consignment ID: ${res.message || 'Server error'}`);
+        return;
+      }
+      setSelectedOrder((prev) =>
+        prev && prev.id === order.id
+          ? {
+              ...prev,
+              status: nextStatus,
+              courier: editCourier,
+              consignmentId: trimmed,
+              courierTrackingUrl: trackingUrl,
+            }
+          : prev
+      );
+      showToast(`✅ Consignment #${trimmed} saved for ${order.id}.`);
+      setIsEditingConsignment(false);
+      setEditConsignmentId('');
+    } finally {
+      setIsSavingConsignment(false);
+    }
+  };
+
+  const openResellerPanel = (order: AdminOrder) => {
+    const isOutside = (order.zone || order.district || '').toLowerCase().includes('outside');
+    setResellerSupplier(order.supplierName || 'Azan Wholesale');
+    setResellerRef(order.supplierOrderRef || '');
+    setResellerProductCost(order.supplierProductCostBdt != null ? String(order.supplierProductCostBdt) : '');
+    setResellerDeliveryFee(order.supplierDeliveryFeeBdt != null ? String(order.supplierDeliveryFeeBdt) : (isOutside ? '130' : '80'));
+    setResellerPackagingFee(order.supplierPackagingFeeBdt != null ? String(order.supplierPackagingFeeBdt) : '15');
+    setResellerTrackingCode(order.consignmentId || '');
+    setIsResellerOpen(true);
+  };
+
+  const handleCopyForSupplier = (order: AdminOrder) => {
+    const itemsText = order.items.map((it) => `${it.title} (${it.variant}) x${it.quantity}`).join(', ');
+    const text = [
+      `Name: ${order.customerName}`,
+      `Phone: ${order.customerPhone}`,
+      `Address: ${order.shippingAddress}`,
+      `District/Zone: ${order.district || order.zone}`,
+      `Items: ${itemsText}`,
+      `COD Amount: ${order.totalAmount} BDT`,
+    ].join('\n');
+    navigator.clipboard?.writeText(text).then(() => {
+      setCopiedForSupplier(true);
+      setTimeout(() => setCopiedForSupplier(false), 2000);
+      showToast('📋 Customer details copied! Paste directly in supplier portal.');
+    }).catch(() => {});
+  };
+
+  const handleSaveReseller = async (order: AdminOrder) => {
+    if (!resellerSupplier.trim()) {
+      showToast('⚠️ Please enter Supplier Name.');
+      return;
+    }
+    const pCost = Number(resellerProductCost || 0);
+    const dFee = Number(resellerDeliveryFee || 0);
+    const pkgFee = Number(resellerPackagingFee || 0);
+
+    setIsSavingReseller(true);
+    try {
+      const res = await saveResellerDispatch(order.id, {
+        supplierName: resellerSupplier.trim(),
+        supplierOrderRef: resellerRef.trim() || undefined,
+        supplierProductCostBdt: pCost,
+        supplierDeliveryFeeBdt: dFee,
+        supplierPackagingFeeBdt: pkgFee,
+        trackingCode: resellerTrackingCode.trim() || undefined,
+      });
+
+      if (!res.success) {
+        showToast(`⚠️ ${res.message || 'Failed to save reseller dispatch'}`);
+        return;
+      }
+
+      const netProfit = order.totalAmount - (pCost + dFee + pkgFee);
+      setSelectedOrder((prev) =>
+        prev && prev.id === order.id
+          ? {
+              ...prev,
+              status: (res.order?.status as OrderStatus) || prev.status,
+              fulfillmentChannel: 'RESELLER',
+              supplierName: resellerSupplier.trim(),
+              supplierOrderRef: resellerRef.trim() || null,
+              supplierProductCostBdt: pCost,
+              supplierDeliveryFeeBdt: dFee,
+              supplierPackagingFeeBdt: pkgFee,
+              resellerProfitBdt: netProfit,
+              supplierSettlementStatus: res.order?.supplierSettlementStatus || 'PENDING',
+              ...(resellerTrackingCode.trim()
+                ? {
+                    consignmentId: resellerTrackingCode.trim(),
+                    courierTrackingUrl: `https://merchant.pathao.com/tracking?consignment_id=${resellerTrackingCode.trim()}`,
+                  }
+                : {}),
+            }
+          : prev
+      );
+      setIsResellerOpen(false);
+      showToast(`✅ Reseller order linked via ${resellerSupplier.trim()} (Net Profit: ৳${netProfit}).`);
+    } finally {
+      setIsSavingReseller(false);
+    }
   };
 
   const statusTabs: { label: string; value: string; count: number; isAlert?: boolean }[] = [
@@ -155,6 +274,12 @@ export default function AdminOrdersDeskPage() {
   ];
 
   const filteredOrders = orders.filter((o) => {
+    const matchesChannel =
+      fulfillmentFilter === 'ALL'
+        ? true
+        : fulfillmentFilter === 'RESELLER'
+        ? o.fulfillmentChannel === 'RESELLER'
+        : o.fulfillmentChannel !== 'RESELLER';
     const matchesStatus =
       selectedStatus === 'ALL'
         ? true
@@ -165,12 +290,17 @@ export default function AdminOrdersDeskPage() {
       o.id.toLowerCase().includes(searchQuery.toLowerCase()) ||
       o.customerName.toLowerCase().includes(searchQuery.toLowerCase()) ||
       o.customerPhone.includes(searchQuery) ||
+      (o.supplierName && o.supplierName.toLowerCase().includes(searchQuery.toLowerCase())) ||
       (o.consignmentId && o.consignmentId.toLowerCase().includes(searchQuery.toLowerCase()));
-    return matchesStatus && matchesSearch;
+    return matchesChannel && matchesStatus && matchesSearch;
   });
 
-  const handleAdvanceStatus = (order: AdminOrder, nextStatus: OrderStatus) => {
-    updateOrderStatus(order.id, nextStatus, `Advanced stage to ${nextStatus}`);
+  const handleAdvanceStatus = async (order: AdminOrder, nextStatus: OrderStatus) => {
+    const res = await updateOrderStatus(order.id, nextStatus, `Advanced stage to ${nextStatus}`);
+    if (!res.success) {
+      showToast(`⚠️ ${res.message || 'Status update failed'}`);
+      return;
+    }
     if (selectedOrder?.id === order.id) {
       setSelectedOrder((prev) => (prev ? { ...prev, status: nextStatus } : null));
     }
@@ -251,6 +381,30 @@ export default function AdminOrdersDeskPage() {
         </div>
       </div>
 
+      {/* Channel Filter + Search */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="inline-flex items-center p-1 bg-white border border-[#E6DFD5] rounded-lg text-[11px] font-mono self-start">
+          {([
+            { id: 'ALL', label: 'All Channels' },
+            { id: 'IN_HOUSE', label: 'In-House Warehouse' },
+            { id: 'RESELLER', label: 'Reselling (Suppliers)' },
+          ] as const).map((ch) => (
+            <button
+              key={ch.id}
+              type="button"
+              onClick={() => setFulfillmentFilter(ch.id)}
+              className={`px-3 py-1.5 rounded-md transition-colors cursor-pointer ${
+                fulfillmentFilter === ch.id
+                  ? 'bg-[#1C1917] text-[#C7A97B] font-bold'
+                  : 'text-[#1C1917]/70 hover:text-[#1C1917]'
+              }`}
+            >
+              {ch.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
       {/* Filter Tabs */}
       <div className="flex items-center space-x-2 overflow-x-auto pb-2 border-b border-[#E6DFD5] text-xs font-mono">
         {statusTabs.map((tab) => (
@@ -299,7 +453,14 @@ export default function AdminOrdersDeskPage() {
         {filteredOrders.map((o) => (
           <div key={o.id} className="p-4 bg-white border border-[#E6DFD5] rounded-lg space-y-3 shadow-xs">
             <div className="flex items-center justify-between">
-              <span className="font-mono font-bold text-[#1C1917] text-sm">{o.id}</span>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="font-mono font-bold text-[#1C1917] text-sm">{o.id}</span>
+                {o.fulfillmentChannel === 'RESELLER' && (
+                  <span className="px-1.5 py-0.5 bg-amber-100 text-amber-900 border border-amber-300 rounded text-[9px] font-mono font-bold uppercase">
+                    RESELLER · {o.supplierName || 'Supplier'}
+                  </span>
+                )}
+              </div>
               <span
                 className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
                   o.status === 'PLACED'
@@ -865,11 +1026,12 @@ export default function AdminOrdersDeskPage() {
                       </button>
                       <button
                         type="button"
+                        disabled={isSavingConsignment}
                         onClick={() => handleSaveConsignment(selectedOrder)}
-                        className="px-3.5 py-1 bg-[#1C1917] text-[#C7A97B] text-[11px] font-bold rounded flex items-center gap-1"
+                        className="px-3.5 py-1 bg-[#1C1917] text-[#C7A97B] text-[11px] font-bold rounded flex items-center gap-1 disabled:opacity-50"
                       >
                         <Check className="w-3 h-3" />
-                        <span>Save Tracking</span>
+                        <span>{isSavingConsignment ? 'Saving...' : 'Save Tracking'}</span>
                       </button>
                     </div>
                   </div>
@@ -923,6 +1085,197 @@ export default function AdminOrdersDeskPage() {
                       <Edit2 className="w-3 h-3" />
                       <span>+ Attach Consignment ID</span>
                     </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Reseller / Importer Dropship Dispatch Panel (Separated from In-House) */}
+              <div className="space-y-2">
+                {selectedOrder.fulfillmentChannel === 'RESELLER' && !isResellerOpen ? (
+                  <div className="p-3.5 bg-amber-50/70 border border-amber-200 rounded space-y-2 text-xs font-mono">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-1.5 text-amber-900 font-bold">
+                        <Building2 className="w-3.5 h-3.5 text-[#8C6D3B]" />
+                        <span>RESELLER · {selectedOrder.supplierName}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openResellerPanel(selectedOrder)}
+                        className="px-2 py-0.5 bg-white border border-amber-300 text-amber-900 rounded text-[10px] font-semibold cursor-pointer"
+                      >
+                        Edit Reseller
+                      </button>
+                    </div>
+                    {selectedOrder.supplierOrderRef && (
+                      <div className="text-[11px] text-stone-600">
+                        Supplier Ref: <span className="font-bold text-stone-900">{selectedOrder.supplierOrderRef}</span>
+                      </div>
+                    )}
+                    <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-amber-200/70 text-[11px]">
+                      <div>Product: {formatBdt(Number(selectedOrder.supplierProductCostBdt || 0))}</div>
+                      <div>Delivery: {formatBdt(Number(selectedOrder.supplierDeliveryFeeBdt || 0))}</div>
+                      <div>Packaging: {formatBdt(Number(selectedOrder.supplierPackagingFeeBdt || 0))}</div>
+                      <div className="font-bold text-emerald-800">
+                        Net Profit: {formatBdt(Number(selectedOrder.resellerProfitBdt || 0))}
+                      </div>
+                    </div>
+                  </div>
+                ) : !isResellerOpen ? (
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyForSupplier(selectedOrder)}
+                      className="flex-1 py-2 px-3 bg-white hover:bg-[#FAF8F5] border border-[#E6DFD5] text-[#1C1917] rounded text-[11px] font-mono font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      {copiedForSupplier ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5 text-[#C7A97B]" />}
+                      <span>{copiedForSupplier ? 'Copied for Supplier' : 'Copy Customer Info'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openResellerPanel(selectedOrder)}
+                      className="flex-1 py-2 px-3 bg-[#FAF8F5] hover:bg-amber-50 border border-[#C7A97B]/60 text-[#8C6D3B] rounded text-[11px] font-mono font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Building2 className="w-3.5 h-3.5" />
+                      <span>Dispatch via Reseller</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="p-3.5 bg-[#FAF8F5] border border-[#C7A97B] rounded space-y-2.5 text-xs font-mono">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold uppercase text-[#8C6D3B] flex items-center gap-1.5">
+                        <Building2 className="w-3.5 h-3.5" />
+                        <span>Reseller / Supplier Dispatch</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyForSupplier(selectedOrder)}
+                        className="px-2 py-0.5 bg-white border border-[#E6DFD5] rounded text-[10px] flex items-center gap-1 cursor-pointer"
+                      >
+                        <Copy className="w-3 h-3 text-[#C7A97B]" />
+                        <span>{copiedForSupplier ? 'Copied!' : 'Copy Info'}</span>
+                      </button>
+                    </div>
+
+                    {/* Quick Supplier Chips */}
+                    <div className="flex flex-wrap gap-1.5">
+                      {knownSuppliers.map((sup) => (
+                        <button
+                          key={sup}
+                          type="button"
+                          onClick={() => setResellerSupplier(sup)}
+                          className={`px-2 py-0.5 rounded text-[10px] border cursor-pointer ${
+                            resellerSupplier === sup
+                              ? 'bg-[#1C1917] text-[#C7A97B] border-[#1C1917] font-bold'
+                              : 'bg-white text-stone-700 border-[#E6DFD5]'
+                          }`}
+                        >
+                          {sup}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div>
+                        <label className="text-[10px] text-stone-500 block mb-0.5">Supplier Name</label>
+                        <input
+                          type="text"
+                          value={resellerSupplier}
+                          onChange={(e) => setResellerSupplier(e.target.value)}
+                          placeholder="e.g. Azan Wholesale"
+                          className="w-full px-2.5 py-1.5 bg-white border border-[#E6DFD5] rounded text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-stone-500 block mb-0.5">Supplier Order ID</label>
+                        <input
+                          type="text"
+                          value={resellerRef}
+                          onChange={(e) => setResellerRef(e.target.value)}
+                          placeholder="ORD-20261203-..."
+                          className="w-full px-2.5 py-1.5 bg-white border border-[#E6DFD5] rounded text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2">
+                      <div>
+                        <label className="text-[10px] text-stone-500 block mb-0.5">Product (৳)</label>
+                        <input
+                          type="number"
+                          value={resellerProductCost}
+                          onChange={(e) => setResellerProductCost(e.target.value)}
+                          placeholder="330"
+                          className="w-full px-2 py-1.5 bg-white border border-[#E6DFD5] rounded text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-stone-500 block mb-0.5">Delivery (৳)</label>
+                        <input
+                          type="number"
+                          value={resellerDeliveryFee}
+                          onChange={(e) => setResellerDeliveryFee(e.target.value)}
+                          placeholder="80"
+                          className="w-full px-2 py-1.5 bg-white border border-[#E6DFD5] rounded text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-stone-500 block mb-0.5">Packaging (৳)</label>
+                        <input
+                          type="number"
+                          value={resellerPackagingFee}
+                          onChange={(e) => setResellerPackagingFee(e.target.value)}
+                          placeholder="15"
+                          className="w-full px-2 py-1.5 bg-white border border-[#E6DFD5] rounded text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="text-[10px] text-stone-500 block mb-0.5">Courier Consignment ID (from Supplier)</label>
+                      <input
+                        type="text"
+                        value={resellerTrackingCode}
+                        onChange={(e) => setResellerTrackingCode(e.target.value)}
+                        placeholder="e.g. DA031226H84M6L"
+                        className="w-full px-2.5 py-1.5 bg-white border border-[#E6DFD5] rounded text-xs"
+                      />
+                    </div>
+
+                    {/* Live Profit Calculation Preview */}
+                    {(() => {
+                      const totalCost =
+                        Number(resellerProductCost || 0) +
+                        Number(resellerDeliveryFee || 0) +
+                        Number(resellerPackagingFee || 0);
+                      const netProfit = selectedOrder.totalAmount - totalCost;
+                      return (
+                        <div className={`p-2 rounded text-[11px] flex items-center justify-between ${
+                          netProfit < 50 ? 'bg-rose-50 text-rose-800 border border-rose-200' : 'bg-emerald-50 text-emerald-900 border border-emerald-200'
+                        }`}>
+                          <span>COD: {formatBdt(selectedOrder.totalAmount)} − Cost: {formatBdt(totalCost)}</span>
+                          <span className="font-bold">Net Profit: {formatBdt(netProfit)}</span>
+                        </div>
+                      );
+                    })()}
+
+                    <div className="flex justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setIsResellerOpen(false)}
+                        className="px-3 py-1.5 bg-stone-100 text-stone-700 rounded text-[11px] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSavingReseller}
+                        onClick={() => handleSaveReseller(selectedOrder)}
+                        className="px-3.5 py-1.5 bg-[#1C1917] text-[#C7A97B] font-bold rounded text-[11px] flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Check className="w-3 h-3" />
+                        <span>{isSavingReseller ? 'Saving...' : 'Save Reseller Dispatch'}</span>
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>

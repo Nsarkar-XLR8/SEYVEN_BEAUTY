@@ -42,7 +42,23 @@ interface AdminContextType {
     notes?: string,
     trackingCode?: string,
     courier?: 'Pathao' | 'Steadfast',
-  ) => void;
+  ) => Promise<{ success: boolean; message?: string }>;
+  saveResellerDispatch: (
+    orderId: string,
+    payload: {
+      supplierName: string;
+      supplierOrderRef?: string;
+      supplierProductCostBdt: number;
+      supplierDeliveryFeeBdt: number;
+      supplierPackagingFeeBdt: number;
+      trackingCode?: string;
+      supplierSettlementStatus?: string;
+    },
+  ) => Promise<{ success: boolean; order?: any; message?: string }>;
+  updateResellerSettlement: (
+    orderId: string,
+    settlementStatus: 'PENDING' | 'RECEIVABLE' | 'SETTLED' | 'RTO_LOSS',
+  ) => Promise<{ success: boolean; message?: string }>;
   updateCODVerification: (orderId: string, status: CODVerificationStatus, notes?: string) => void;
   assignCourier: (
     orderId: string,
@@ -401,16 +417,19 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
         const data = await res.json();
         const list = data?.items || (Array.isArray(data) ? data : null);
         if (Array.isArray(list)) {
-          const normalized = list.map((o: any) => ({
-            ...o,
-            id: o.orderNumber || o.id,
-            consignmentId: o.consignmentId || o.courierBookingId || o.trackingCode,
-            courierTrackingUrl:
-              o.courierTrackingUrl ||
-              (o.courierBookingId
-                ? `https://merchant.pathao.com/tracking?consignment_id=${o.courierBookingId}`
-                : undefined),
-          }));
+          const normalized = list.map((o: any) => {
+            const trackId = o.consignmentId || o.courierBookingId || o.trackingCode;
+            return {
+              ...o,
+              id: o.orderNumber || o.id,
+              consignmentId: trackId,
+              courierTrackingUrl:
+                o.courierTrackingUrl ||
+                (trackId
+                  ? `https://merchant.pathao.com/tracking?consignment_id=${trackId}`
+                  : undefined),
+            };
+          });
           setOrders(normalized);
           safeStorageSet(STORAGE_KEYS.ORDERS, JSON.stringify(normalized));
         }
@@ -775,46 +794,158 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
   };
 
   // Orders
-  const updateOrderStatus = (
+  const updateOrderStatus = async (
     orderId: string,
     nextStatus: OrderStatus,
     notes?: string,
     trackingCode?: string,
     courier?: 'Pathao' | 'Steadfast',
-  ) => {
+  ): Promise<{ success: boolean; message?: string }> => {
     const apiUrl = API_BASE_URL;
     const trackingUrl = courier === 'Steadfast'
-      ? `https://steadfast.com.bd/tracking/${trackingCode || ''}`
+      ? `https://steadfast.com.bd/t/${trackingCode || ''}`
       : `https://merchant.pathao.com/tracking?consignment_id=${trackingCode || ''}`;
 
-    adminFetch(`${apiUrl}/admin/orders/${orderId}/status`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        status: nextStatus,
-        notes,
-        ...(trackingCode ? { trackingCode } : {}),
-      }),
-    }, handleUnauthorized).catch(() => {});
+    try {
+      const res = await adminFetch(`${apiUrl}/admin/orders/${orderId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          status: nextStatus,
+          notes,
+          ...(trackingCode ? { trackingCode, courierBookingId: trackingCode } : {}),
+        }),
+      }, handleUnauthorized);
 
-    setOrders((prev) => {
-      const updated = prev.map((o) =>
-        o.id === orderId
-          ? {
-              ...o,
-              status: nextStatus,
-              ...(trackingCode ? { consignmentId: trackingCode, courierTrackingUrl: trackingUrl } : {}),
-              ...(courier ? { courier } : {}),
-              agentNotes: notes ? `${o.agentNotes ? o.agentNotes + ' | ' : ''}${notes}` : o.agentNotes,
-              updatedAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) + ' BST',
-            }
-          : o
-      );
-      safeStorageSet(STORAGE_KEYS.ORDERS, JSON.stringify(updated));
-      return updated;
-    });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        const msg = errData?.message || `Backend rejected update (HTTP ${res.status})`;
+        return { success: false, message: Array.isArray(msg) ? msg.join(', ') : String(msg) };
+      }
+
+      const saved = await res.json().catch(() => null);
+
+      setOrders((prev) => {
+        const updated = prev.map((o) =>
+          o.id === orderId
+            ? {
+                ...o,
+                status: nextStatus,
+                ...(trackingCode ? { consignmentId: trackingCode, courierTrackingUrl: trackingUrl } : {}),
+                ...(courier ? { courier } : {}),
+                ...(saved?.supplierSettlementStatus ? { supplierSettlementStatus: saved.supplierSettlementStatus } : {}),
+                ...(saved?.resellerProfitBdt !== undefined && saved?.resellerProfitBdt !== null ? { resellerProfitBdt: Number(saved.resellerProfitBdt) } : {}),
+                agentNotes: notes ? `${o.agentNotes ? o.agentNotes + ' | ' : ''}${notes}` : o.agentNotes,
+                updatedAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) + ' BST',
+              }
+            : o
+        );
+        safeStorageSet(STORAGE_KEYS.ORDERS, JSON.stringify(updated));
+        return updated;
+      });
+
+      return { success: true };
+    } catch (err: any) {
+      return { success: false, message: err?.message || 'Network error updating order' };
+    }
+  };
+
+  const saveResellerDispatch = async (
+    orderId: string,
+    payload: {
+      supplierName: string;
+      supplierOrderRef?: string;
+      supplierProductCostBdt: number;
+      supplierDeliveryFeeBdt: number;
+      supplierPackagingFeeBdt: number;
+      trackingCode?: string;
+      supplierSettlementStatus?: string;
+    },
+  ): Promise<{ success: boolean; order?: any; message?: string }> => {
+    try {
+      const res = await adminFetch(`${API_BASE_URL}/admin/orders/${orderId}/reseller`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }, handleUnauthorized);
+
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const msg = data?.message || `Failed to save reseller dispatch (HTTP ${res.status})`;
+        return { success: false, message: Array.isArray(msg) ? msg.join(', ') : String(msg) };
+      }
+
+      const cleanTrack = payload.trackingCode?.trim();
+      const trackingUrl = cleanTrack
+        ? `https://merchant.pathao.com/tracking?consignment_id=${cleanTrack}`
+        : undefined;
+
+      setOrders((prev) => {
+        const updated = prev.map((o) =>
+          o.id === orderId
+            ? {
+                ...o,
+                status: (data?.status as OrderStatus) || (cleanTrack ? 'SHIPPED' : o.status),
+                fulfillmentChannel: 'RESELLER' as const,
+                supplierName: data?.supplierName || payload.supplierName,
+                supplierOrderRef: data?.supplierOrderRef ?? payload.supplierOrderRef ?? null,
+                supplierProductCostBdt: Number(data?.supplierProductCostBdt ?? payload.supplierProductCostBdt),
+                supplierDeliveryFeeBdt: Number(data?.supplierDeliveryFeeBdt ?? payload.supplierDeliveryFeeBdt),
+                supplierPackagingFeeBdt: Number(data?.supplierPackagingFeeBdt ?? payload.supplierPackagingFeeBdt),
+                resellerProfitBdt: Number(data?.resellerProfitBdt ?? 0),
+                supplierSettlementStatus: data?.supplierSettlementStatus || 'PENDING',
+                ...(cleanTrack ? { consignmentId: cleanTrack, courierTrackingUrl: trackingUrl } : {}),
+                updatedAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) + ' BST',
+              }
+            : o
+        );
+        safeStorageSet(STORAGE_KEYS.ORDERS, JSON.stringify(updated));
+        return updated;
+      });
+
+      return { success: true, order: data };
+    } catch (err: any) {
+      return { success: false, message: err?.message || 'Network error saving reseller dispatch' };
+    }
+  };
+
+  const updateResellerSettlement = async (
+    orderId: string,
+    settlementStatus: 'PENDING' | 'RECEIVABLE' | 'SETTLED' | 'RTO_LOSS',
+  ): Promise<{ success: boolean; message?: string }> => {
+    try {
+      const res = await adminFetch(`${API_BASE_URL}/admin/orders/${orderId}/reseller/settlement`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ settlementStatus }),
+      }, handleUnauthorized);
+
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const msg = data?.message || `Failed to update settlement (HTTP ${res.status})`;
+        return { success: false, message: Array.isArray(msg) ? msg.join(', ') : String(msg) };
+      }
+
+      setOrders((prev) => {
+        const updated = prev.map((o) =>
+          o.id === orderId
+            ? {
+                ...o,
+                supplierSettlementStatus: settlementStatus,
+                ...(settlementStatus === 'RTO_LOSS' ? { resellerProfitBdt: 0 } : {}),
+              }
+            : o
+        );
+        safeStorageSet(STORAGE_KEYS.ORDERS, JSON.stringify(updated));
+        return updated;
+      });
+
+      return { success: true };
+    } catch (err: any) {
+      return { success: false, message: err?.message || 'Network error updating settlement' };
+    }
   };
 
   const updateCODVerification = (orderId: string, status: CODVerificationStatus, notes?: string) => {
@@ -1472,6 +1603,8 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
         hasRole,
         orders,
         updateOrderStatus,
+        saveResellerDispatch,
+        updateResellerSettlement,
         updateCODVerification,
         assignCourier,
         addManualOrder,

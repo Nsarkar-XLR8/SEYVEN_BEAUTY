@@ -20,6 +20,7 @@ export type OrderStatus =
   | 'PACKED'
   | 'SHIPPED'
   | 'DELIVERED'
+  | 'RETURNED'
   | 'CANCELLED';
 
 export type CODVerificationStatus = 'PENDING' | 'VERIFIED' | 'FAILED' | 'FLAGGED';
@@ -93,6 +94,10 @@ export interface AdminOrder {
   supplierPackagingFeeBdt?: number | null;
   resellerProfitBdt?: number | null;
   supplierSettlementStatus?: 'PENDING' | 'RECEIVABLE' | 'SETTLED' | 'RTO_LOSS' | null;
+  returnReceiptStatus?: 'NOT_RECEIVED' | 'RECEIVED' | 'CLAIMED' | null;
+  returnReason?: string | null;
+  returnNetLossBdt?: number | null;
+  returnReceivedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }

@@ -39,8 +39,10 @@ export default function ResellingHubPage() {
       ? resellerOrders
       : resellerOrders.filter((o) => (o.supplierName || 'Unknown Supplier') === selectedSupplier);
 
-  // Isolated financial calculations
-  const activeOrders = filteredOrders.filter((o) => o.status !== 'CANCELLED' && o.supplierSettlementStatus !== 'RTO_LOSS');
+  // Isolated financial calculations (Returned orders are strictly excluded from Sales & Profit)
+  const activeOrders = filteredOrders.filter(
+    (o) => o.status !== 'CANCELLED' && o.status !== 'RETURNED' && o.supplierSettlementStatus !== 'RTO_LOSS',
+  );
   const totalCodCollected = activeOrders.reduce((s, o) => s + Number(o.totalAmount || 0), 0);
   const totalSupplierCost = activeOrders.reduce(
     (s, o) =>
@@ -60,7 +62,7 @@ export default function ResellingHubPage() {
     .reduce((s, o) => s + Number(o.resellerProfitBdt || 0), 0);
 
   const pendingTransitProfit = filteredOrders
-    .filter((o) => o.status !== 'DELIVERED' && o.status !== 'CANCELLED' && o.supplierSettlementStatus !== 'SETTLED' && o.supplierSettlementStatus !== 'RTO_LOSS')
+    .filter((o) => o.status !== 'DELIVERED' && o.status !== 'CANCELLED' && o.status !== 'RETURNED' && o.supplierSettlementStatus !== 'SETTLED' && o.supplierSettlementStatus !== 'RTO_LOSS')
     .reduce((s, o) => s + Number(o.resellerProfitBdt || 0), 0);
 
   const handleSettlementChange = async (

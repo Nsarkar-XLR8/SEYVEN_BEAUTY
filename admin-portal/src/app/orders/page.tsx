@@ -39,7 +39,7 @@ import { ManualOrderModal } from '@/components/orders/manual-order-modal';
 import { ReplacementOrderModal } from '@/components/orders/replacement-order-modal';
 
 export default function AdminOrdersDeskPage() {
-  const { orders, updateOrderStatus, saveResellerDispatch, updateCODVerification, assignCourier, deleteOrder, refreshOrders, isSyncingOrders } = useAdmin();
+  const { orders, updateOrderStatus, saveResellerDispatch, updateOrderReturn, updateCODVerification, assignCourier, deleteOrder, refreshOrders, isSyncingOrders } = useAdmin();
 
   const [selectedStatus, setSelectedStatus] = useState<string>('ALL');
   const [fulfillmentFilter, setFulfillmentFilter] = useState<'ALL' | 'IN_HOUSE' | 'RESELLER'>('ALL');
@@ -73,10 +73,28 @@ export default function AdminOrdersDeskPage() {
   const [isSavingReseller, setIsSavingReseller] = useState(false);
   const [copiedForSupplier, setCopiedForSupplier] = useState(false);
 
+  // Mark Returned (RTO) State
+  const [isMarkingReturn, setIsMarkingReturn] = useState(false);
+  const [markReturnReason, setMarkReturnReason] = useState('');
+  const [markReturnLoss, setMarkReturnLoss] = useState('');
+  const [isSavingReturn, setIsSavingReturn] = useState(false);
+
   useEffect(() => {
     setIsResellerOpen(false);
     setIsEditingConsignment(false);
+    setIsMarkingReturn(false);
   }, [selectedOrder?.id]);
+
+  const getPreviousReturns = (order: AdminOrder) => {
+    const cleanPhone = (order.customerPhone || '').replace(/\D/g, '').slice(-10);
+    if (!cleanPhone || cleanPhone.length < 8) return [];
+    return orders.filter(
+      (o) =>
+        o.id !== order.id &&
+        o.status === 'RETURNED' &&
+        (o.customerPhone || '').replace(/\D/g, '').slice(-10) === cleanPhone,
+    );
+  };
 
   const knownSuppliers = Array.from(
     new Set([
@@ -271,6 +289,7 @@ export default function AdminOrdersDeskPage() {
     { label: 'Packed', value: 'PACKED', count: orders.filter((o) => o.status === 'PACKED').length },
     { label: 'Shipped', value: 'SHIPPED', count: orders.filter((o) => o.status === 'SHIPPED').length },
     { label: 'Delivered', value: 'DELIVERED', count: orders.filter((o) => o.status === 'DELIVERED').length },
+    { label: 'Returned', value: 'RETURNED', count: orders.filter((o) => o.status === 'RETURNED').length },
   ];
 
   const filteredOrders = orders.filter((o) => {
@@ -458,6 +477,11 @@ export default function AdminOrdersDeskPage() {
                 {o.fulfillmentChannel === 'RESELLER' && (
                   <span className="px-1.5 py-0.5 bg-amber-100 text-amber-900 border border-amber-300 rounded text-[9px] font-mono font-bold uppercase">
                     RESELLER · {o.supplierName || 'Supplier'}
+                  </span>
+                )}
+                {getPreviousReturns(o).length > 0 && (
+                  <span className="px-1.5 py-0.5 bg-rose-100 text-rose-800 border border-rose-300 rounded text-[9px] font-mono font-bold uppercase">
+                    ⚠️ PREV RETURN ({getPreviousReturns(o).length}x)
                   </span>
                 )}
               </div>
@@ -768,6 +792,30 @@ export default function AdminOrdersDeskPage() {
                   {selectedOrder.shippingAddress} · {selectedOrder.district}
                 </div>
               </div>
+
+              {/* Repeat Returner Customer Warning */}
+              {(() => {
+                const prevReturns = getPreviousReturns(selectedOrder);
+                if (prevReturns.length === 0) return null;
+                return (
+                  <div className="p-3 bg-rose-50 border border-rose-300 rounded text-xs font-mono space-y-1">
+                    <div className="flex items-center gap-1.5 text-rose-800 font-bold">
+                      <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                      <span>⚠️ REPEAT RETURN WARNING ({prevReturns.length} Previous Return{prevReturns.length > 1 ? 's' : ''})</span>
+                    </div>
+                    <p className="text-[11px] text-rose-700 font-sans">
+                      এই ফোন নাম্বার থেকে আগে রিটার্ন হয়েছে — ডিসপ্যাচের আগে অ্যাডভান্স ডেলিভারি চার্জ নিন অথবা ডাবল-ভেরিফাই করুন:
+                    </p>
+                    <div className="text-[10px] text-rose-900 space-y-0.5 pt-0.5">
+                      {prevReturns.slice(0, 3).map((pr) => (
+                        <div key={pr.id}>
+                          • <strong>{pr.id}</strong> {pr.returnReason ? `(${pr.returnReason})` : ''}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Linked Replacement Badges */}
               {selectedOrder.replacementOrderId && (
@@ -1367,14 +1415,85 @@ export default function AdminOrdersDeskPage() {
                     </button>
                   </>
                 )}
-                {selectedOrder.status === 'SHIPPED' && (
-                  <button
-                    type="button"
-                    onClick={() => handleAdvanceStatus(selectedOrder, 'DELIVERED')}
-                    className="w-full py-2.5 bg-emerald-800 text-white font-bold rounded"
-                  >
-                    Mark Delivered
-                  </button>
+                {selectedOrder.status === 'SHIPPED' && !isMarkingReturn && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleAdvanceStatus(selectedOrder, 'DELIVERED')}
+                      className="w-full py-2.5 bg-emerald-800 hover:bg-emerald-700 text-white font-bold rounded cursor-pointer"
+                    >
+                      Mark Delivered
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMarkReturnReason('');
+                        setMarkReturnLoss('');
+                        setIsMarkingReturn(true);
+                      }}
+                      className="w-full py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-300 font-bold rounded cursor-pointer"
+                    >
+                      Mark Returned (RTO)
+                    </button>
+                  </>
+                )}
+                {selectedOrder.status === 'SHIPPED' && isMarkingReturn && (
+                  <div className="col-span-2 p-3 bg-rose-50/70 border border-rose-200 rounded space-y-2">
+                    <div className="text-[11px] font-bold text-rose-900 uppercase">
+                      Mark Parcel as Returned (Not Received Yet)
+                    </div>
+                    <input
+                      type="text"
+                      value={markReturnReason}
+                      onChange={(e) => setMarkReturnReason(e.target.value)}
+                      placeholder="Return Reason (e.g. Paid Return - Nibe na)"
+                      className="w-full px-2.5 py-1.5 bg-white border border-rose-200 rounded text-xs"
+                    />
+                    <input
+                      type="number"
+                      value={markReturnLoss}
+                      onChange={(e) => setMarkReturnLoss(e.target.value)}
+                      placeholder="Net Courier Loss ৳ (Optional — invoice asle diben)"
+                      className="w-full px-2.5 py-1.5 bg-white border border-rose-200 rounded text-xs"
+                    />
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsMarkingReturn(false)}
+                        className="px-3 py-1 bg-white border border-stone-200 text-stone-700 rounded text-[11px] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSavingReturn}
+                        onClick={async () => {
+                          setIsSavingReturn(true);
+                          try {
+                            const res = await updateOrderReturn(selectedOrder.id, {
+                              returnReceiptStatus: 'NOT_RECEIVED',
+                              returnReason: markReturnReason.trim() || 'Courier Return',
+                              ...(markReturnLoss !== '' ? { returnNetLossBdt: Number(markReturnLoss) } : {}),
+                            });
+                            if (!res.success) {
+                              showToast(`⚠️ ${res.message || 'Failed to mark returned'}`);
+                              return;
+                            }
+                            setSelectedOrder((prev) =>
+                              prev ? { ...prev, status: 'RETURNED', returnReceiptStatus: 'NOT_RECEIVED', returnReason: markReturnReason.trim() || 'Courier Return' } : null,
+                            );
+                            setIsMarkingReturn(false);
+                            showToast(`📦 ${selectedOrder.id} marked RETURNED & added to Return Products (/returns).`);
+                          } finally {
+                            setIsSavingReturn(false);
+                          }
+                        }}
+                        className="px-3 py-1 bg-rose-700 text-white font-bold rounded text-[11px] cursor-pointer disabled:opacity-50"
+                      >
+                        {isSavingReturn ? 'Saving...' : 'Confirm Return'}
+                      </button>
+                    </div>
+                  </div>
                 )}
                 {(selectedOrder.status === 'DELIVERED' || selectedOrder.status === 'SHIPPED') && (
                   <button

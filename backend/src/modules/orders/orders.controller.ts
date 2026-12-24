@@ -27,6 +27,7 @@ import { RtoReturnsService } from './services/rto-returns.service';
 import { CreateManualOrderDto } from './dto/create-manual-order.dto';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto';
 import { UpdateResellerDispatchDto } from './dto/update-reseller-dispatch.dto';
+import { UpdateOrderReturnDto } from './dto/update-order-return.dto';
 import { LogCallVerificationDto } from './dto/log-call-verification.dto';
 import { ListOrdersQueryDto } from './dto/list-orders-query.dto';
 import { ExportManifestDto, ManifestExportFormat } from './dto/export-manifest.dto';
@@ -217,6 +218,26 @@ export class OrdersController {
     @CurrentUser() user: AuthUser,
   ) {
     return this.ordersService.updateResellerSettlement(id, settlementStatus, user?.userId);
+  }
+
+  @Patch('admin/orders/:id/return')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(
+    UserRole.SUPER_ADMIN,
+    UserRole.FULFILLMENT_OPERATOR,
+    UserRole.FINANCE_OFFICER,
+    UserRole.SUPPORT_AGENT,
+  )
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Mark order RETURNED or update return receipt status and Net Courier Loss',
+  })
+  async updateOrderReturn(
+    @Param('id') id: string,
+    @Body() dto: UpdateOrderReturnDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.ordersService.updateOrderReturn(id, dto, user?.userId);
   }
 
   @Post('admin/orders/:id/call-verification')

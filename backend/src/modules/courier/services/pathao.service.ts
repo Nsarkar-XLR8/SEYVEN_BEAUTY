@@ -343,7 +343,15 @@ export class PathaoService {
         await this.prisma.$transaction(async (tx) => {
           await tx.order.update({
             where: { id: order.id },
-            data: { status: targetStatus },
+            data: {
+              status: targetStatus,
+              ...(targetStatus === OrderStatus.RETURNED
+                ? {
+                    returnReceiptStatus: order.returnReceiptStatus || 'NOT_RECEIVED',
+                    returnReason: dto.reason || dto.order_status || 'Paid Return / Returned',
+                  }
+                : {}),
+            },
           });
 
           await tx.orderAuditLog.create({
@@ -443,6 +451,10 @@ export class PathaoService {
         return OrderStatus.SHIPPED;
       case 'returned':
       case 'return_received':
+      case 'paid_return':
+      case 'paid-return':
+      case 'paid return':
+      case 'return':
         return OrderStatus.RETURNED;
       case 'cancelled':
         return OrderStatus.CANCELLED;

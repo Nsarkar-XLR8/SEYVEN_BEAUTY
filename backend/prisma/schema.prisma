@@ -246,6 +246,10 @@ model Order {
   supplierPackagingFeeBdt  Decimal?           @map("supplier_packaging_fee_bdt") @db.Decimal(10, 2)
   resellerProfitBdt        Decimal?           @map("reseller_profit_bdt") @db.Decimal(10, 2)
   supplierSettlementStatus String?            @map("supplier_settlement_status") @db.VarChar(30)
+  returnReceiptStatus      String?            @map("return_receipt_status") @db.VarChar(30)
+  returnReason             String?            @map("return_reason") @db.VarChar(255)
+  returnNetLossBdt         Decimal?           @map("return_net_loss_bdt") @db.Decimal(10, 2)
+  returnReceivedAt         DateTime?          @map("return_received_at") @db.Timestamptz(6)
   createdAt           DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt           DateTime                @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
   loyaltyTransactions LoyaltyTransaction[]

@@ -14,6 +14,7 @@ import { OrderStateMachine } from '../state-machine/order-state-machine';
 import { CreateManualOrderDto } from '../dto/create-manual-order.dto';
 import { UpdateOrderStatusDto } from '../dto/update-order-status.dto';
 import { UpdateResellerDispatchDto } from '../dto/update-reseller-dispatch.dto';
+import { UpdateOrderReturnDto } from '../dto/update-order-return.dto';
 import { LogCallVerificationDto } from '../dto/log-call-verification.dto';
 import { ListOrdersQueryDto } from '../dto/list-orders-query.dto';
 import { AuthUser } from '../../auth/decorators/current-user.decorator';
@@ -621,6 +622,13 @@ export class OrdersService {
             updateData.courierBookingId = dto.courierBookingId;
           }
 
+          if (dto.status === OrderStatus.RETURNED) {
+            updateData.returnReceiptStatus = (order as any).returnReceiptStatus || 'NOT_RECEIVED';
+            if (dto.reason || dto.notes) {
+              updateData.returnReason = dto.reason || dto.notes;
+            }
+          }
+
           if (order.fulfillmentChannel === 'RESELLER') {
             if (dto.status === OrderStatus.DELIVERED && order.supplierSettlementStatus !== 'SETTLED') {
               updateData.supplierSettlementStatus = 'RECEIVABLE';
@@ -799,6 +807,74 @@ export class OrdersService {
       supplierDeliveryFeeBdt: Number(updatedOrder.supplierDeliveryFeeBdt ?? 0),
       supplierPackagingFeeBdt: Number(updatedOrder.supplierPackagingFeeBdt ?? 0),
       resellerProfitBdt: Number(updatedOrder.resellerProfitBdt ?? 0),
+    };
+  }
+
+  /**
+   * Mark an order as RETURNED or update its return receipt status, reason, and 1-field Net Courier Loss (BDT)
+   */
+  async updateOrderReturn(orderId: string, dto: UpdateOrderReturnDto, staffUserId?: string) {
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId);
+    const order = await this.prisma.order.findFirst({
+      where: isUuid ? { id: orderId } : { orderNumber: orderId },
+    });
+
+    if (!order) {
+      throw new NotFoundException(`Order with ID '${orderId}' not found`);
+    }
+
+    const allowedReceipts = ['NOT_RECEIVED', 'RECEIVED', 'CLAIMED'];
+    const nextReceipt = dto.returnReceiptStatus
+      ? dto.returnReceiptStatus.toUpperCase().trim()
+      : ((order as any).returnReceiptStatus || 'NOT_RECEIVED');
+
+    if (!allowedReceipts.includes(nextReceipt)) {
+      throw new BadRequestException(`Invalid returnReceiptStatus: ${nextReceipt}`);
+    }
+
+    const shouldTransitionToReturned =
+      order.status !== OrderStatus.RETURNED &&
+      order.status !== OrderStatus.DELIVERED &&
+      order.status !== OrderStatus.CANCELLED;
+
+    const updatedOrder = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.order.update({
+        where: { id: order.id },
+        data: {
+          ...(shouldTransitionToReturned ? { status: OrderStatus.RETURNED } : {}),
+          returnReceiptStatus: nextReceipt,
+          ...(dto.returnReason !== undefined ? { returnReason: dto.returnReason.trim() || null } : {}),
+          ...(dto.returnNetLossBdt !== undefined ? { returnNetLossBdt: Number(dto.returnNetLossBdt) } : {}),
+          ...(nextReceipt === 'RECEIVED' && !(order as any).returnReceivedAt
+            ? { returnReceivedAt: new Date() }
+            : {}),
+          ...(order.fulfillmentChannel === 'RESELLER'
+            ? { supplierSettlementStatus: 'RTO_LOSS', resellerProfitBdt: 0 }
+            : {}),
+        },
+      });
+
+      await tx.orderAuditLog.create({
+        data: {
+          id: uuidv4(),
+          orderId: order.id,
+          staffUserId: staffUserId || null,
+          action: 'ORDER_RETURN_UPDATED',
+          previousStatus: order.status,
+          newStatus: updated.status,
+          reason: `Return (${nextReceipt})${dto.returnReason ? `: ${dto.returnReason}` : ''}${dto.returnNetLossBdt !== undefined ? ` | Net Loss: ৳${dto.returnNetLossBdt}` : ''}`,
+        },
+      });
+
+      return updated;
+    });
+
+    return {
+      ...updatedOrder,
+      returnReceiptStatus: (updatedOrder as any).returnReceiptStatus || 'NOT_RECEIVED',
+      returnReason: (updatedOrder as any).returnReason || null,
+      returnNetLossBdt: (updatedOrder as any).returnNetLossBdt != null ? Number((updatedOrder as any).returnNetLossBdt) : null,
+      returnReceivedAt: (updatedOrder as any).returnReceivedAt || null,
     };
   }
 
@@ -1038,6 +1114,10 @@ export class OrdersService {
           supplierPackagingFeeBdt: (o as any).supplierPackagingFeeBdt != null ? Number((o as any).supplierPackagingFeeBdt) : null,
           resellerProfitBdt: (o as any).resellerProfitBdt != null ? Number((o as any).resellerProfitBdt) : null,
           supplierSettlementStatus: (o as any).supplierSettlementStatus || null,
+          returnReceiptStatus: (o as any).returnReceiptStatus || null,
+          returnReason: (o as any).returnReason || null,
+          returnNetLossBdt: (o as any).returnNetLossBdt != null ? Number((o as any).returnNetLossBdt) : null,
+          returnReceivedAt: (o as any).returnReceivedAt || null,
           paymentMethod: 'COD',
           codVerification: (addr?.fraudAnalysis?.riskLevel === 'HIGH_RISK')
             ? 'FLAGGED'

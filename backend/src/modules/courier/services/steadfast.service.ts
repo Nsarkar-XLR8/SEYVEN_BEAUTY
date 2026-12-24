@@ -297,7 +297,15 @@ export class SteadfastService {
         await this.prisma.$transaction(async (tx) => {
           await tx.order.update({
             where: { id: order.id },
-            data: { status: targetStatus },
+            data: {
+              status: targetStatus,
+              ...(targetStatus === OrderStatus.RETURNED
+                ? {
+                    returnReceiptStatus: order.returnReceiptStatus || 'NOT_RECEIVED',
+                    returnReason: dto.reason || dto.status || 'Returned',
+                  }
+                : {}),
+            },
           });
 
           await tx.orderAuditLog.create({

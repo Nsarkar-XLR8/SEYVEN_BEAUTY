@@ -59,6 +59,15 @@ interface AdminContextType {
     orderId: string,
     settlementStatus: 'PENDING' | 'RECEIVABLE' | 'SETTLED' | 'RTO_LOSS',
   ) => Promise<{ success: boolean; message?: string }>;
+  updateOrderReturn: (
+    orderId: string,
+    payload: {
+      returnReceiptStatus?: 'NOT_RECEIVED' | 'RECEIVED' | 'CLAIMED';
+      returnReason?: string;
+      returnNetLossBdt?: number;
+    },
+  ) => Promise<{ success: boolean; order?: any; message?: string }>;
+  syncCourierReturns: () => Promise<{ checked: number; updated: number }>;
   updateCODVerification: (orderId: string, status: CODVerificationStatus, notes?: string) => void;
   assignCourier: (
     orderId: string,
@@ -948,6 +957,96 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const updateOrderReturn = async (
+    orderId: string,
+    payload: {
+      returnReceiptStatus?: 'NOT_RECEIVED' | 'RECEIVED' | 'CLAIMED';
+      returnReason?: string;
+      returnNetLossBdt?: number;
+    },
+  ): Promise<{ success: boolean; order?: any; message?: string }> => {
+    try {
+      const res = await adminFetch(`${API_BASE_URL}/admin/orders/${orderId}/return`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }, handleUnauthorized);
+
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const msg = data?.message || `Failed to update return (HTTP ${res.status})`;
+        return { success: false, message: Array.isArray(msg) ? msg.join(', ') : String(msg) };
+      }
+
+      setOrders((prev) => {
+        const updated = prev.map((o) =>
+          o.id === orderId
+            ? {
+                ...o,
+                status: (data?.status as OrderStatus) || 'RETURNED',
+                returnReceiptStatus: data?.returnReceiptStatus || payload.returnReceiptStatus || 'NOT_RECEIVED',
+                returnReason: data?.returnReason !== undefined ? data.returnReason : (payload.returnReason ?? o.returnReason),
+                returnNetLossBdt: data?.returnNetLossBdt !== undefined ? data.returnNetLossBdt : (payload.returnNetLossBdt ?? o.returnNetLossBdt),
+                returnReceivedAt: data?.returnReceivedAt || o.returnReceivedAt,
+                ...(o.fulfillmentChannel === 'RESELLER'
+                  ? { supplierSettlementStatus: 'RTO_LOSS' as const, resellerProfitBdt: 0 }
+                  : {}),
+                updatedAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) + ' BST',
+              }
+            : o
+        );
+        safeStorageSet(STORAGE_KEYS.ORDERS, JSON.stringify(updated));
+        return updated;
+      });
+
+      return { success: true, order: data };
+    } catch (err: any) {
+      return { success: false, message: err?.message || 'Network error updating return' };
+    }
+  };
+
+  const syncCourierReturns = async (): Promise<{ checked: number; updated: number }> => {
+    const shippedWithCode = orders.filter(
+      (o) => o.status === 'SHIPPED' && o.consignmentId && o.consignmentId !== 'Assigned on Dispatch',
+    );
+    let updatedCount = 0;
+
+    for (const ord of shippedWithCode) {
+      try {
+        const isSteadfast = (ord.courier || '').toLowerCase().includes('steadfast');
+        const endpoint = isSteadfast
+          ? `${API_BASE_URL}/courier/steadfast/tracking/${encodeURIComponent(ord.consignmentId!)}`
+          : `${API_BASE_URL}/courier/pathao/tracking/${encodeURIComponent(ord.consignmentId!)}`;
+
+        const res = await adminFetch(endpoint, {}, handleUnauthorized);
+        if (!res.ok) continue;
+        const data = await res.json().catch(() => null);
+        const rawStatus = String(
+          data?.data?.order_status_slug ||
+          data?.data?.order_status ||
+          data?.delivery_status ||
+          data?.status ||
+          '',
+        ).toLowerCase();
+
+        if (rawStatus.includes('return')) {
+          const r = await updateOrderReturn(ord.id, {
+            returnReceiptStatus: 'NOT_RECEIVED',
+            returnReason: data?.data?.reason || data?.data?.order_status || 'Paid Return / Courier Return',
+          });
+          if (r.success) updatedCount++;
+        } else if (rawStatus === 'delivered') {
+          const r = await updateOrderStatus(ord.id, 'DELIVERED', 'Synced as DELIVERED from courier API');
+          if (r.success) updatedCount++;
+        }
+      } catch {
+        // Ignore single courier API failure and continue checking remaining parcels
+      }
+    }
+
+    return { checked: shippedWithCode.length, updated: updatedCount };
+  };
+
   const updateCODVerification = (orderId: string, status: CODVerificationStatus, notes?: string) => {
     setOrders((prev) => {
       const updated = prev.map((o) =>
@@ -1605,6 +1704,8 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
         updateOrderStatus,
         saveResellerDispatch,
         updateResellerSettlement,
+        updateOrderReturn,
+        syncCourierReturns,
         updateCODVerification,
         assignCourier,
         addManualOrder,

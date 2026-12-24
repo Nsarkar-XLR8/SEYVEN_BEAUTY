@@ -21,6 +21,7 @@ import {
   ShieldCheck,
   Users,
   Building2,
+  RotateCcw,
 } from 'lucide-react';
 import { useAdmin } from '@/context/admin-context';
 import { StaffRole } from '@/types/admin';
@@ -67,6 +68,12 @@ export function AdminLayoutShell({ children }: { children: React.ReactNode }) {
       href: '/reselling',
       icon: Building2,
       allowedRoles: ['SUPER_ADMIN', 'FULFILLMENT_OPERATOR', 'FINANCE_OFFICER'],
+    },
+    {
+      name: 'Return Products',
+      href: '/returns',
+      icon: RotateCcw,
+      allowedRoles: ['SUPER_ADMIN', 'FULFILLMENT_OPERATOR', 'FINANCE_OFFICER', 'SUPPORT_AGENT'],
     },
     {
       name: 'Customer Intelligence',

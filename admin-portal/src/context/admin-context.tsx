@@ -65,6 +65,9 @@ interface AdminContextType {
       returnReceiptStatus?: 'NOT_RECEIVED' | 'RECEIVED' | 'CLAIMED';
       returnReason?: string;
       returnNetLossBdt?: number;
+      returnedAt?: string;
+      returnConsignmentId?: string;
+      returnCourierStatus?: string;
     },
   ) => Promise<{ success: boolean; order?: any; message?: string }>;
   syncCourierReturns: () => Promise<{ checked: number; updated: number }>;
@@ -963,6 +966,9 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
       returnReceiptStatus?: 'NOT_RECEIVED' | 'RECEIVED' | 'CLAIMED';
       returnReason?: string;
       returnNetLossBdt?: number;
+      returnedAt?: string;
+      returnConsignmentId?: string;
+      returnCourierStatus?: string;
     },
   ): Promise<{ success: boolean; order?: any; message?: string }> => {
     try {
@@ -988,6 +994,9 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
                 returnReason: data?.returnReason !== undefined ? data.returnReason : (payload.returnReason ?? o.returnReason),
                 returnNetLossBdt: data?.returnNetLossBdt !== undefined ? data.returnNetLossBdt : (payload.returnNetLossBdt ?? o.returnNetLossBdt),
                 returnReceivedAt: data?.returnReceivedAt || o.returnReceivedAt,
+                returnedAt: data?.returnedAt || payload.returnedAt || o.returnedAt,
+                returnConsignmentId: data?.returnConsignmentId !== undefined ? data.returnConsignmentId : (payload.returnConsignmentId ?? o.returnConsignmentId),
+                returnCourierStatus: data?.returnCourierStatus !== undefined ? data.returnCourierStatus : (payload.returnCourierStatus ?? o.returnCourierStatus),
                 ...(o.fulfillmentChannel === 'RESELLER'
                   ? { supplierSettlementStatus: 'RTO_LOSS' as const, resellerProfitBdt: 0 }
                   : {}),

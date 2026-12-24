@@ -250,6 +250,9 @@ model Order {
   returnReason             String?            @map("return_reason") @db.VarChar(255)
   returnNetLossBdt         Decimal?           @map("return_net_loss_bdt") @db.Decimal(10, 2)
   returnReceivedAt         DateTime?          @map("return_received_at") @db.Timestamptz(6)
+  returnedAt               DateTime?          @map("returned_at") @db.Timestamptz(6)
+  returnConsignmentId      String?            @map("return_consignment_id") @db.VarChar(100)
+  returnCourierStatus      String?            @map("return_courier_status") @db.VarChar(100)
   createdAt           DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt           DateTime                @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
   loyaltyTransactions LoyaltyTransaction[]

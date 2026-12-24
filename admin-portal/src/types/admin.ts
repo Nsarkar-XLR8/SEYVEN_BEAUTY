@@ -98,6 +98,9 @@ export interface AdminOrder {
   returnReason?: string | null;
   returnNetLossBdt?: number | null;
   returnReceivedAt?: string | null;
+  returnedAt?: string | null;
+  returnConsignmentId?: string | null;
+  returnCourierStatus?: string | null;
   createdAt: string;
   updatedAt: string;
 }

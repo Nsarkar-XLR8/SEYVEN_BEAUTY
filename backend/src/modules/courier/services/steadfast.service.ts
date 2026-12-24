@@ -303,6 +303,8 @@ export class SteadfastService {
                 ? {
                     returnReceiptStatus: order.returnReceiptStatus || 'NOT_RECEIVED',
                     returnReason: dto.reason || dto.status || 'Returned',
+                    returnedAt: (order as any).returnedAt || new Date(),
+                    returnCourierStatus: dto.status || 'Return In Transit',
                   }
                 : {}),
             },

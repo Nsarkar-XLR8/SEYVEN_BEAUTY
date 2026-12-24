@@ -17,4 +17,19 @@ export class UpdateOrderReturnDto {
   @IsNumber()
   @Min(0)
   returnNetLossBdt?: number;
+
+  @ApiPropertyOptional({ description: 'Actual date when courier marked parcel returned (ISO/YYYY-MM-DD)' })
+  @IsOptional()
+  @IsString()
+  returnedAt?: string;
+
+  @ApiPropertyOptional({ description: 'Return consignment ID (e.g. RS181226WGSFY7)' })
+  @IsOptional()
+  @IsString()
+  returnConsignmentId?: string;
+
+  @ApiPropertyOptional({ description: 'Current reverse transit status (e.g. Return In Transit)' })
+  @IsOptional()
+  @IsString()
+  returnCourierStatus?: string;
 }

@@ -624,6 +624,9 @@ export class OrdersService {
 
           if (dto.status === OrderStatus.RETURNED) {
             updateData.returnReceiptStatus = (order as any).returnReceiptStatus || 'NOT_RECEIVED';
+            if (!(order as any).returnedAt) {
+              updateData.returnedAt = new Date();
+            }
             if (dto.reason || dto.notes) {
               updateData.returnReason = dto.reason || dto.notes;
             }
@@ -837,14 +840,21 @@ export class OrdersService {
       order.status !== OrderStatus.DELIVERED &&
       order.status !== OrderStatus.CANCELLED;
 
+    const parsedReturnedAt = dto.returnedAt
+      ? new Date(dto.returnedAt)
+      : ((order as any).returnedAt || new Date());
+
     const updatedOrder = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.order.update({
         where: { id: order.id },
         data: {
           ...(shouldTransitionToReturned ? { status: OrderStatus.RETURNED } : {}),
           returnReceiptStatus: nextReceipt,
+          returnedAt: isNaN(parsedReturnedAt.getTime()) ? new Date() : parsedReturnedAt,
           ...(dto.returnReason !== undefined ? { returnReason: dto.returnReason.trim() || null } : {}),
           ...(dto.returnNetLossBdt !== undefined ? { returnNetLossBdt: Number(dto.returnNetLossBdt) } : {}),
+          ...(dto.returnConsignmentId !== undefined ? { returnConsignmentId: dto.returnConsignmentId.trim() || null } : {}),
+          ...(dto.returnCourierStatus !== undefined ? { returnCourierStatus: dto.returnCourierStatus.trim() || null } : {}),
           ...(nextReceipt === 'RECEIVED' && !(order as any).returnReceivedAt
             ? { returnReceivedAt: new Date() }
             : {}),
@@ -875,6 +885,9 @@ export class OrdersService {
       returnReason: (updatedOrder as any).returnReason || null,
       returnNetLossBdt: (updatedOrder as any).returnNetLossBdt != null ? Number((updatedOrder as any).returnNetLossBdt) : null,
       returnReceivedAt: (updatedOrder as any).returnReceivedAt || null,
+      returnedAt: (updatedOrder as any).returnedAt || null,
+      returnConsignmentId: (updatedOrder as any).returnConsignmentId || null,
+      returnCourierStatus: (updatedOrder as any).returnCourierStatus || null,
     };
   }
 
@@ -1118,6 +1131,9 @@ export class OrdersService {
           returnReason: (o as any).returnReason || null,
           returnNetLossBdt: (o as any).returnNetLossBdt != null ? Number((o as any).returnNetLossBdt) : null,
           returnReceivedAt: (o as any).returnReceivedAt || null,
+          returnedAt: (o as any).returnedAt || null,
+          returnConsignmentId: (o as any).returnConsignmentId || null,
+          returnCourierStatus: (o as any).returnCourierStatus || null,
           paymentMethod: 'COD',
           codVerification: (addr?.fraudAnalysis?.riskLevel === 'HIGH_RISK')
             ? 'FLAGGED'

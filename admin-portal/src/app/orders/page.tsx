@@ -77,6 +77,9 @@ export default function AdminOrdersDeskPage() {
   const [isMarkingReturn, setIsMarkingReturn] = useState(false);
   const [markReturnReason, setMarkReturnReason] = useState('');
   const [markReturnLoss, setMarkReturnLoss] = useState('');
+  const [markReturnDate, setMarkReturnDate] = useState('');
+  const [markReturnRsId, setMarkReturnRsId] = useState('');
+  const [markReturnCourierStatus, setMarkReturnCourierStatus] = useState('Return In Transit');
   const [isSavingReturn, setIsSavingReturn] = useState(false);
 
   useEffect(() => {
@@ -1429,6 +1432,9 @@ export default function AdminOrdersDeskPage() {
                       onClick={() => {
                         setMarkReturnReason('');
                         setMarkReturnLoss('');
+                        setMarkReturnDate(new Date().toISOString().slice(0, 10));
+                        setMarkReturnRsId('');
+                        setMarkReturnCourierStatus('Return In Transit');
                         setIsMarkingReturn(true);
                       }}
                       className="w-full py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-300 font-bold rounded cursor-pointer"
@@ -1442,6 +1448,34 @@ export default function AdminOrdersDeskPage() {
                     <div className="text-[11px] font-bold text-rose-900 uppercase">
                       Mark Parcel as Returned (Not Received Yet)
                     </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="text-[9px] text-rose-800 block mb-0.5">Return Date (Courier)</label>
+                        <input
+                          type="date"
+                          value={markReturnDate}
+                          onChange={(e) => setMarkReturnDate(e.target.value)}
+                          className="w-full px-2 py-1.5 bg-white border border-rose-200 rounded text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[9px] text-rose-800 block mb-0.5">Return ID (e.g. RS...)</label>
+                        <input
+                          type="text"
+                          value={markReturnRsId}
+                          onChange={(e) => setMarkReturnRsId(e.target.value)}
+                          placeholder="RS181226WGSFY7"
+                          className="w-full px-2 py-1.5 bg-white border border-rose-200 rounded text-xs"
+                        />
+                      </div>
+                    </div>
+                    <input
+                      type="text"
+                      value={markReturnCourierStatus}
+                      onChange={(e) => setMarkReturnCourierStatus(e.target.value)}
+                      placeholder="Current Status (e.g. Return In Transit)"
+                      className="w-full px-2.5 py-1.5 bg-white border border-rose-200 rounded text-xs"
+                    />
                     <input
                       type="text"
                       value={markReturnReason}
@@ -1473,6 +1507,9 @@ export default function AdminOrdersDeskPage() {
                             const res = await updateOrderReturn(selectedOrder.id, {
                               returnReceiptStatus: 'NOT_RECEIVED',
                               returnReason: markReturnReason.trim() || 'Courier Return',
+                              ...(markReturnDate ? { returnedAt: markReturnDate } : {}),
+                              ...(markReturnRsId.trim() ? { returnConsignmentId: markReturnRsId.trim() } : {}),
+                              ...(markReturnCourierStatus.trim() ? { returnCourierStatus: markReturnCourierStatus.trim() } : {}),
                               ...(markReturnLoss !== '' ? { returnNetLossBdt: Number(markReturnLoss) } : {}),
                             });
                             if (!res.success) {
@@ -1480,7 +1517,15 @@ export default function AdminOrdersDeskPage() {
                               return;
                             }
                             setSelectedOrder((prev) =>
-                              prev ? { ...prev, status: 'RETURNED', returnReceiptStatus: 'NOT_RECEIVED', returnReason: markReturnReason.trim() || 'Courier Return' } : null,
+                              prev ? {
+                                ...prev,
+                                status: 'RETURNED',
+                                returnReceiptStatus: 'NOT_RECEIVED',
+                                returnReason: markReturnReason.trim() || 'Courier Return',
+                                returnedAt: markReturnDate || new Date().toISOString(),
+                                returnConsignmentId: markReturnRsId.trim() || null,
+                                returnCourierStatus: markReturnCourierStatus.trim() || 'Return In Transit',
+                              } : null,
                             );
                             setIsMarkingReturn(false);
                             showToast(`📦 ${selectedOrder.id} marked RETURNED & added to Return Products (/returns).`);

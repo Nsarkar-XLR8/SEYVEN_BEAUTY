@@ -349,6 +349,8 @@ export class PathaoService {
                 ? {
                     returnReceiptStatus: order.returnReceiptStatus || 'NOT_RECEIVED',
                     returnReason: dto.reason || dto.order_status || 'Paid Return / Returned',
+                    returnedAt: (order as any).returnedAt || new Date(),
+                    returnCourierStatus: dto.order_status || 'Return In Transit',
                   }
                 : {}),
             },

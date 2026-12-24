@@ -27,11 +27,32 @@ function resolveCourierType(order: AdminOrder): 'Pathao' | 'Steadfast' {
   return 'Pathao';
 }
 
-function getDaysPending(dateStr?: string): number {
+function getReturnDateSource(order: AdminOrder): string {
+  return order.returnedAt || order.updatedAt || order.createdAt || '';
+}
+
+function getDaysPending(dateStr?: string | null): number {
   if (!dateStr) return 0;
-  const parsed = new Date(dateStr).getTime();
-  if (isNaN(parsed)) return 0;
-  return Math.max(0, Math.floor((Date.now() - parsed) / (1000 * 60 * 60 * 24)));
+  const parsed = new Date(dateStr);
+  if (isNaN(parsed.getTime())) return 0;
+  const now = new Date();
+  const returnMidnight = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate()).getTime();
+  const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  return Math.max(0, Math.floor((todayMidnight - returnMidnight) / 86400000));
+}
+
+function toInputDate(dateStr?: string | null): string {
+  if (!dateStr) return new Date().toISOString().slice(0, 10);
+  const parsed = new Date(dateStr);
+  if (isNaN(parsed.getTime())) return new Date().toISOString().slice(0, 10);
+  return parsed.toISOString().slice(0, 10);
+}
+
+function formatDisplayDate(dateStr?: string | null): string {
+  if (!dateStr) return 'N/A';
+  const parsed = new Date(dateStr);
+  if (isNaN(parsed.getTime())) return String(dateStr);
+  return parsed.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
 function escapeCsvCell(val: string | number): string {
@@ -43,7 +64,7 @@ function escapeCsvCell(val: string | number): string {
 }
 
 export default function ReturnProductsPage() {
-  const { orders, updateOrderReturn, syncCourierReturns, refreshOrders, isSyncingOrders } = useAdmin();
+  const { orders, updateOrderReturn, syncCourierReturns, isSyncingOrders } = useAdmin();
 
   const [courierFilter, setCourierFilter] = useState<'ALL' | 'Pathao' | 'Steadfast'>('ALL');
   const [receiptFilter, setReceiptFilter] = useState<'NOT_RECEIVED' | 'RECEIVED' | 'ALL'>('NOT_RECEIVED');
@@ -51,10 +72,13 @@ export default function ReturnProductsPage() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
 
-  // 1-field Net Courier Loss editor state
-  const [editingLossOrderId, setEditingLossOrderId] = useState<string | null>(null);
+  // Return details & 1-field Net Courier Loss editor state
+  const [editingOrderId, setEditingOrderId] = useState<string | null>(null);
   const [editLossValue, setEditLossValue] = useState('');
   const [editReasonValue, setEditReasonValue] = useState('');
+  const [editReturnDateValue, setEditReturnDateValue] = useState('');
+  const [editRsIdValue, setEditRsIdValue] = useState('');
+  const [editStatusValue, setEditStatusValue] = useState('');
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -80,6 +104,15 @@ export default function ReturnProductsPage() {
         : !isReceived;
     return matchesCourier && matchesReceipt;
   });
+
+  const openEditor = (o: AdminOrder) => {
+    setEditingOrderId(o.id);
+    setEditLossValue(o.returnNetLossBdt != null ? String(o.returnNetLossBdt) : '');
+    setEditReasonValue(o.returnReason || '');
+    setEditReturnDateValue(toInputDate(getReturnDateSource(o)));
+    setEditRsIdValue(o.returnConsignmentId || '');
+    setEditStatusValue(o.returnCourierStatus || 'Return In Transit');
+  };
 
   const handleSyncCourier = async () => {
     setIsSyncingCourier(true);
@@ -119,25 +152,28 @@ export default function ReturnProductsPage() {
     }
   };
 
-  const handleSaveLoss = async (order: AdminOrder) => {
+  const handleSaveDetails = async (order: AdminOrder) => {
     setUpdatingId(order.id);
     try {
       const res = await updateOrderReturn(order.id, {
         returnNetLossBdt: editLossValue !== '' ? Number(editLossValue) : 0,
         returnReason: editReasonValue.trim() || undefined,
+        returnedAt: editReturnDateValue || undefined,
+        returnConsignmentId: editRsIdValue.trim(),
+        returnCourierStatus: editStatusValue.trim() || 'Return In Transit',
       });
       if (!res.success) {
-        showToast(`⚠️ ${res.message || 'Failed to save loss'}`);
+        showToast(`⚠️ ${res.message || 'Failed to save return details'}`);
         return;
       }
-      setEditingLossOrderId(null);
-      showToast(`✅ Saved Net Courier Loss for ${order.id}.`);
+      setEditingOrderId(null);
+      showToast(`✅ Saved return details & loss for ${order.id}.`);
     } finally {
       setUpdatingId(null);
     }
   };
 
-  // Separate Excel (UTF-8 BOM CSV) Download per Courier — STRICTLY "Not Received" parcels only, privacy-safe 6 columns
+  // Separate Excel (UTF-8 BOM CSV) Download per Courier — STRICTLY "Not Received" parcels only, privacy-safe 8 columns
   const handleDownloadExcel = (targetCourier: 'Pathao' | 'Steadfast') => {
     const list = notReceivedOrders.filter((o) => resolveCourierType(o) === targetCourier);
     if (list.length === 0) {
@@ -147,28 +183,30 @@ export default function ReturnProductsPage() {
 
     const headers = [
       'Consignment ID',
+      'Return Consignment ID',
       'Order ID',
       'Return Date',
       'Days Pending',
+      'Current Status',
       'Product & Qty',
       'Return Reason',
     ];
 
     const rows = list.map((o) => {
-      const dateIso = o.updatedAt || o.createdAt || '';
-      const formattedDate = dateIso && !isNaN(new Date(dateIso).getTime())
-        ? new Date(dateIso).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
-        : dateIso;
-      const daysPending = getDaysPending(o.updatedAt || o.createdAt);
+      const dateSrc = getReturnDateSource(o);
+      const formattedDate = formatDisplayDate(dateSrc);
+      const daysPending = getDaysPending(dateSrc);
       const productsSummary = (o.items || [])
         .map((it) => `${it.title}${it.variant ? ` (${it.variant})` : ''} x${it.quantity}`)
         .join(' | ');
 
       return [
         escapeCsvCell(o.consignmentId || 'N/A'),
+        escapeCsvCell(o.returnConsignmentId || 'Pending RS'),
         escapeCsvCell(o.id),
         escapeCsvCell(formattedDate),
-        escapeCsvCell(`${daysPending} day(s)`),
+        daysPending, // Pure integer so Excel can sort numerically!
+        escapeCsvCell(o.returnCourierStatus || 'Return In Transit'),
         escapeCsvCell(productsSummary),
         escapeCsvCell(o.returnReason || 'Courier Return'),
       ].join(',');
@@ -246,7 +284,7 @@ export default function ReturnProductsPage() {
             {notReceivedOrders.length}
           </div>
           <div className="text-[11px] font-mono text-stone-500">
-            Still with courier / in transit back
+            Claim recommended after 7+ days
           </div>
         </div>
 
@@ -383,15 +421,20 @@ export default function ReturnProductsPage() {
           <div className="grid grid-cols-1 gap-3 md:hidden">
             {filteredOrders.map((o) => {
               const courier = resolveCourierType(o);
-              const daysPending = getDaysPending(o.updatedAt || o.createdAt);
+              const dateSrc = getReturnDateSource(o);
+              const daysPending = getDaysPending(dateSrc);
               const isReceived = o.returnReceiptStatus === 'RECEIVED';
-              const isEditing = editingLossOrderId === o.id;
+              const isEditing = editingOrderId === o.id;
+              const trackIdForUrl = o.returnConsignmentId || o.consignmentId;
 
               return (
                 <div key={o.id} className="p-4 bg-white border border-[#E6DFD5] rounded-lg space-y-3 text-xs font-mono">
                   <div className="flex items-start justify-between">
                     <div>
                       <div className="font-bold text-[#1C1917]">{o.consignmentId || 'No Consignment ID'}</div>
+                      {o.returnConsignmentId && (
+                        <div className="text-[11px] font-bold text-[#8C6D3B]">Return ID: {o.returnConsignmentId}</div>
+                      )}
                       <div className="text-[11px] text-stone-500">Order: {o.id} · {courier}</div>
                     </div>
                     <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
@@ -410,17 +453,49 @@ export default function ReturnProductsPage() {
                   </div>
 
                   <div className="flex items-center justify-between text-[11px] text-stone-500">
-                    <span>Reason: {o.returnReason || 'Courier Return'}</span>
-                    {!isReceived && <span className="font-bold text-rose-700">{daysPending}d pending</span>}
+                    <span>{o.returnCourierStatus || 'Return In Transit'} · {formatDisplayDate(dateSrc)}</span>
+                    {!isReceived && (
+                      <span className={`font-bold ${daysPending > 7 ? 'text-rose-700' : 'text-amber-800'}`}>
+                        {daysPending}d {daysPending > 7 ? '· Claim Ready' : ''}
+                      </span>
+                    )}
                   </div>
 
                   {isEditing ? (
                     <div className="p-2.5 bg-[#FAF8F5] border border-[#C7A97B] rounded space-y-2">
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="text-[9px] text-stone-500 block">Return Date</label>
+                          <input
+                            type="date"
+                            value={editReturnDateValue}
+                            onChange={(e) => setEditReturnDateValue(e.target.value)}
+                            className="w-full px-2 py-1 bg-white border border-[#E6DFD5] rounded text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[9px] text-stone-500 block">Net Loss (৳)</label>
+                          <input
+                            type="number"
+                            value={editLossValue}
+                            onChange={(e) => setEditLossValue(e.target.value)}
+                            placeholder="115.5"
+                            className="w-full px-2 py-1 bg-white border border-[#E6DFD5] rounded text-xs"
+                          />
+                        </div>
+                      </div>
                       <input
-                        type="number"
-                        value={editLossValue}
-                        onChange={(e) => setEditLossValue(e.target.value)}
-                        placeholder="Net Courier Loss (৳) e.g. 61 or 116"
+                        type="text"
+                        value={editRsIdValue}
+                        onChange={(e) => setEditRsIdValue(e.target.value)}
+                        placeholder="Return Consignment ID (e.g. RS181226WGSFY7)"
+                        className="w-full px-2 py-1.5 bg-white border border-[#E6DFD5] rounded text-xs"
+                      />
+                      <input
+                        type="text"
+                        value={editStatusValue}
+                        onChange={(e) => setEditStatusValue(e.target.value)}
+                        placeholder="Current Status (e.g. Return In Transit)"
                         className="w-full px-2 py-1.5 bg-white border border-[#E6DFD5] rounded text-xs"
                       />
                       <input
@@ -433,7 +508,7 @@ export default function ReturnProductsPage() {
                       <div className="flex justify-end gap-2">
                         <button
                           type="button"
-                          onClick={() => setEditingLossOrderId(null)}
+                          onClick={() => setEditingOrderId(null)}
                           className="px-2.5 py-1 bg-stone-100 rounded text-[10px]"
                         >
                           Cancel
@@ -441,10 +516,10 @@ export default function ReturnProductsPage() {
                         <button
                           type="button"
                           disabled={updatingId === o.id}
-                          onClick={() => handleSaveLoss(o)}
+                          onClick={() => handleSaveDetails(o)}
                           className="px-3 py-1 bg-[#1C1917] text-[#C7A97B] font-bold rounded text-[10px]"
                         >
-                          Save Loss
+                          Save
                         </button>
                       </div>
                     </div>
@@ -458,28 +533,24 @@ export default function ReturnProductsPage() {
                       </div>
                       <button
                         type="button"
-                        onClick={() => {
-                          setEditingLossOrderId(o.id);
-                          setEditLossValue(o.returnNetLossBdt != null ? String(o.returnNetLossBdt) : '');
-                          setEditReasonValue(o.returnReason || '');
-                        }}
+                        onClick={() => openEditor(o)}
                         className="px-2 py-1 bg-white border border-[#E6DFD5] rounded text-[10px] flex items-center gap-1 cursor-pointer"
                       >
                         <Edit2 className="w-3 h-3 text-[#C7A97B]" />
-                        <span>Edit Loss</span>
+                        <span>Edit Details</span>
                       </button>
                     </div>
                   )}
 
                   <div className="flex items-center justify-between pt-1">
-                    {o.consignmentId ? (
+                    {trackIdForUrl ? (
                       <a
-                        href={o.courierTrackingUrl || `https://merchant.pathao.com/tracking?consignment_id=${o.consignmentId}`}
+                        href={`https://merchant.pathao.com/tracking?consignment_id=${trackIdForUrl}`}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="text-[11px] text-[#8C6D3B] hover:underline flex items-center gap-1"
                       >
-                        <span>Track</span>
+                        <span>Track {o.returnConsignmentId ? 'RS' : 'Parcel'}</span>
                         <ExternalLink className="w-3 h-3" />
                       </a>
                     ) : <span />}
@@ -515,29 +586,31 @@ export default function ReturnProductsPage() {
             <table className="w-full text-left border-collapse text-xs font-mono">
               <thead>
                 <tr className="bg-[#FAF8F5] border-b border-[#E6DFD5] text-[10px] uppercase tracking-wider text-stone-500">
-                  <th className="p-3.5">Consignment / Order</th>
+                  <th className="p-3.5">Consignment / Return ID</th>
                   <th className="p-3.5">Product & Qty</th>
-                  <th className="p-3.5">Return Reason & Age</th>
+                  <th className="p-3.5">Return Date & Status</th>
                   <th className="p-3.5">Net Courier Loss</th>
-                  <th className="p-3.5">Receipt Status</th>
+                  <th className="p-3.5">Receipt</th>
                   <th className="p-3.5 text-right print:hidden">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E6DFD5]">
                 {filteredOrders.map((o) => {
                   const courier = resolveCourierType(o);
-                  const daysPending = getDaysPending(o.updatedAt || o.createdAt);
+                  const dateSrc = getReturnDateSource(o);
+                  const daysPending = getDaysPending(dateSrc);
                   const isReceived = o.returnReceiptStatus === 'RECEIVED';
-                  const isEditing = editingLossOrderId === o.id;
+                  const isEditing = editingOrderId === o.id;
+                  const trackIdForUrl = o.returnConsignmentId || o.consignmentId;
 
                   return (
                     <tr key={o.id} className="hover:bg-[#FAF8F5]/60">
                       <td className="p-3.5">
                         <div className="font-bold text-[#1C1917] flex items-center gap-1.5">
                           <span>{o.consignmentId || 'N/A'}</span>
-                          {o.consignmentId && (
+                          {trackIdForUrl && (
                             <a
-                              href={o.courierTrackingUrl || `https://merchant.pathao.com/tracking?consignment_id=${o.consignmentId}`}
+                              href={`https://merchant.pathao.com/tracking?consignment_id=${trackIdForUrl}`}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="text-[#C7A97B] hover:text-[#1C1917] print:hidden"
@@ -546,6 +619,9 @@ export default function ReturnProductsPage() {
                             </a>
                           )}
                         </div>
+                        {o.returnConsignmentId && (
+                          <div className="text-[10px] font-bold text-[#8C6D3B]">RS: {o.returnConsignmentId}</div>
+                        )}
                         <div className="text-[11px] text-stone-600">{o.id}</div>
                         <span className={`inline-block mt-0.5 px-1.5 py-0.2 rounded text-[9px] font-bold ${
                           courier === 'Pathao' ? 'bg-rose-50 text-rose-800' : 'bg-emerald-50 text-emerald-800'
@@ -559,24 +635,46 @@ export default function ReturnProductsPage() {
                             {it.title} <span className="text-stone-400">x{it.quantity}</span>
                           </div>
                         ))}
+                        <div className="text-[10px] text-stone-500 mt-0.5">Reason: {o.returnReason || 'Courier Return'}</div>
                       </td>
                       <td className="p-3.5">
-                        <div className="text-[11px] text-stone-700">{o.returnReason || 'Courier Return'}</div>
+                        <div className="text-[11px] font-semibold text-stone-800">{formatDisplayDate(dateSrc)}</div>
+                        <div className="text-[10px] text-stone-500">{o.returnCourierStatus || 'Return In Transit'}</div>
                         {!isReceived && (
-                          <div className="text-[10px] text-rose-700 font-bold mt-0.5">
-                            {daysPending} day(s) pending
+                          <div className={`text-[10px] font-bold mt-0.5 ${daysPending > 7 ? 'text-rose-700' : 'text-amber-800'}`}>
+                            Pending: {daysPending} day{daysPending === 1 ? '' : 's'} {daysPending > 7 ? '⚠️ Claim Ready' : ''}
                           </div>
                         )}
                       </td>
                       <td className="p-3.5">
                         {isEditing ? (
-                          <div className="space-y-1.5">
+                          <div className="space-y-1.5 max-w-[200px]">
+                            <input
+                              type="date"
+                              value={editReturnDateValue}
+                              onChange={(e) => setEditReturnDateValue(e.target.value)}
+                              className="w-full px-2 py-1 bg-white border border-[#E6DFD5] rounded text-[10px]"
+                            />
+                            <input
+                              type="text"
+                              value={editRsIdValue}
+                              onChange={(e) => setEditRsIdValue(e.target.value)}
+                              placeholder="RS ID (RS181226WGSFY7)"
+                              className="w-full px-2 py-1 bg-white border border-[#E6DFD5] rounded text-[10px]"
+                            />
+                            <input
+                              type="text"
+                              value={editStatusValue}
+                              onChange={(e) => setEditStatusValue(e.target.value)}
+                              placeholder="Return In Transit"
+                              className="w-full px-2 py-1 bg-white border border-[#E6DFD5] rounded text-[10px]"
+                            />
                             <input
                               type="number"
                               value={editLossValue}
                               onChange={(e) => setEditLossValue(e.target.value)}
-                              placeholder="Loss ৳ (e.g. 116)"
-                              className="w-28 px-2 py-1 bg-white border border-[#C7A97B] rounded text-xs"
+                              placeholder="Net Loss ৳ (e.g. 115.5)"
+                              className="w-full px-2 py-1 bg-white border border-[#C7A97B] rounded text-xs"
                               autoFocus
                             />
                             <input
@@ -584,20 +682,20 @@ export default function ReturnProductsPage() {
                               value={editReasonValue}
                               onChange={(e) => setEditReasonValue(e.target.value)}
                               placeholder="Reason"
-                              className="w-36 px-2 py-1 bg-white border border-[#E6DFD5] rounded text-[10px] block"
+                              className="w-full px-2 py-1 bg-white border border-[#E6DFD5] rounded text-[10px]"
                             />
                             <div className="flex gap-1">
                               <button
                                 type="button"
                                 disabled={updatingId === o.id}
-                                onClick={() => handleSaveLoss(o)}
+                                onClick={() => handleSaveDetails(o)}
                                 className="px-2 py-0.5 bg-[#1C1917] text-[#C7A97B] rounded text-[10px] font-bold flex items-center gap-0.5 cursor-pointer"
                               >
                                 <Check className="w-3 h-3" /> Save
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setEditingLossOrderId(null)}
+                                onClick={() => setEditingOrderId(null)}
                                 className="px-2 py-0.5 bg-stone-100 text-stone-600 rounded text-[10px] cursor-pointer"
                               >
                                 Cancel
@@ -611,13 +709,9 @@ export default function ReturnProductsPage() {
                             </span>
                             <button
                               type="button"
-                              onClick={() => {
-                                setEditingLossOrderId(o.id);
-                                setEditLossValue(o.returnNetLossBdt != null ? String(o.returnNetLossBdt) : '');
-                                setEditReasonValue(o.returnReason || '');
-                              }}
+                              onClick={() => openEditor(o)}
                               className="p-1 text-stone-400 hover:text-[#1C1917] print:hidden cursor-pointer"
-                              title="Edit Net Courier Loss"
+                              title="Edit Return Date, RS ID & Loss"
                             >
                               <Edit2 className="w-3 h-3" />
                             </button>

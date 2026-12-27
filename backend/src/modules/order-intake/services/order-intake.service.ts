@@ -107,9 +107,18 @@ export class OrderIntakeService {
 
     // confirm/cancel by reply
     const replyTo = message.reply_to_message?.message_id;
-    if (replyTo && (lower === 'confirm' || lower === 'cancel')) {
-      const draft = await this.prisma.orderIntakeDraft.findUnique({ where: { chatId_messageId: { chatId, messageId: String(replyTo) } } as any }).catch(()=>null);
-      if (!draft) { await this.tg.sendMessage(chatId, 'Draft khuje paini.'); return; }
+    if (lower === 'confirm' || lower === 'cancel') {
+      let draft: any = null;
+      if (replyTo) {
+        draft = await this.prisma.orderIntakeDraft.findUnique({ where: { chatId_messageId: { chatId, messageId: String(replyTo) } } as any }).catch(()=>null);
+      }
+      if (!draft) {
+        draft = await this.prisma.orderIntakeDraft.findFirst({
+          where: { chatId, status: { in: ['PARSED', 'NEEDS_REVIEW', 'FAILED'] as any } },
+          orderBy: { createdAt: 'desc' },
+        }).catch(()=>null);
+      }
+      if (!draft) { await this.tg.sendMessage(chatId, 'Draft khuje paini. Age order text pathan.'); return; }
       if (lower === 'cancel') { await this.cancelDraft(draft.id, chatId); return; }
       await this.confirmDraft(draft.id, chatId); return;
     }
@@ -125,6 +134,20 @@ export class OrderIntakeService {
       }
     }
 
+    // edit latest draft without reply: "Phone: 01..." etc
+    if (!replyTo && /^[a-zA-Z _\/-]{2,30}\s*:\s*.+/.test(text) && !/name\s*:|phone\s*:|address\s*:|product\s*:|price\s*:/i.test(text)) {
+      const draft = await this.prisma.orderIntakeDraft.findFirst({
+        where: { chatId, status: { in: ['PARSED', 'NEEDS_REVIEW', 'FAILED'] as any } },
+        orderBy: { createdAt: 'desc' },
+      }).catch(()=>null);
+      if (draft) {
+        const merged = this.mergeEdit(draft, text);
+        await this.prisma.orderIntakeDraft.update({ where: { id: draft.id }, data: { rawText: merged, status: 'RECEIVED', errorMessage: null } });
+        await this.processParsedDraft(draft.id, chatId, Number(draft.messageId), merged, true);
+        return;
+      }
+    }
+
     // new text order
     if (/name\s*:|phone\s*:|address\s*:|product\s*:|price\s*:/i.test(text)) {
       await this.handleMessage(message, undefined);
@@ -132,7 +155,7 @@ export class OrderIntakeService {
     }
 
     if (lower === '/start' || lower === '/help') {
-      await this.tg.sendMessage(chatId, 'Order intake bot (P1). Send text/caption in this format:\nName:\nPhone:\nAddress:\nProduct:\nQty:\nPrice:\nSource: Meta\nThen reply CONFIRM to save to Google Sheet.');
+      await this.tg.sendMessage(chatId, 'Order intake bot (P1). Send text/caption in this format:\nName:\nPhone:\nAddress:\nProduct:\nQty:\nPrice:\nSource: Meta\nThen reply CONFIRM to save to Google Sheet, or CANCEL.');
     }
   }
 

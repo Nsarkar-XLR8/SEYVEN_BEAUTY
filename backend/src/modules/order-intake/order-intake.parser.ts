@@ -23,16 +23,13 @@ const FIELD_ALIASES: Record<keyof Omit<ParsedOrder, 'missing' | 'confidence' | '
   note: ['note', 'notes', 'comment'],
 };
 
-function clean(v?: string) {
-  return (v || '').replace(/\s+/g, ' ').trim();
-}
+function clean(v?: string) { return (v || '').replace(/\s+/g, ' ').trim(); }
 
 export function normalizePhone(input?: string): string | undefined {
   const raw = clean(input).replace(/[\s\-().]/g, '');
   if (!raw) return undefined;
   let p = raw;
   if (p.startsWith('+88')) p = p.slice(1);
-  if (p.startsWith('88') && p.length === 13) p = p;
   if (/^01\d{9}$/.test(p)) p = '88' + p;
   if (/^8801\d{9}$/.test(p)) return '+' + p;
   if (/^01\d{9}$/.test(raw)) return '+880' + raw.slice(1);
@@ -53,9 +50,7 @@ export function parseOrderText(text?: string): ParsedOrder {
     const value = clean(m[2]);
     if (!value) continue;
     for (const [field, aliases] of Object.entries(FIELD_ALIASES)) {
-      if (aliases.includes(key)) {
-        (out as any)[field] = value;
-      }
+      if (aliases.includes(key)) (out as any)[field] = value;
     }
     if (['qty', 'quantity'].includes(key)) out.qty = Number(value.replace(/[^\d.]/g, '')) || undefined;
     if (['price', 'amount', 'total', 'total price'].includes(key)) out.price = Number(value.replace(/[^\d.]/g, '')) || undefined;
@@ -63,29 +58,63 @@ export function parseOrderText(text?: string): ParsedOrder {
 
   if (out.phone) out.phone = normalizePhone(out.phone);
   if (!out.qty) out.qty = 1;
-  if (!out.source) out.source = 'Telegram';
+  if (!out.source) out.source = 'Meta';
+  finalizeParsed(out);
+  return out;
+}
 
+export function finalizeParsed(out: ParsedOrder) {
   const required = ['name', 'phone', 'address', 'product', 'price'] as const;
-  for (const k of required) if (!(out as any)[k]) out.missing.push(k);
+  out.missing = [];
+  for (const k of required) {
+    const v = (out as any)[k];
+    if (v === undefined || v === null || String(v).trim() === '' || (k === 'price' && !(Number(v) > 0))) out.missing.push(k);
+  }
   const found = required.length - out.missing.length;
   out.confidence = Number((found / required.length).toFixed(2));
+  if (!out.qty || Number(out.qty) <= 0) out.qty = 1;
+  if (out.price !== undefined) out.price = Number(out.price);
   return out;
+}
+
+export function mergeParsedOrders(primary: ParsedOrder, ai?: Partial<ParsedOrder> | null): ParsedOrder {
+  const merged: ParsedOrder = { ...primary, missing: [], confidence: 0, rawText: primary.rawText || '' };
+  const take = (key: keyof ParsedOrder) => {
+    const pv = (primary as any)[key];
+    const av = ai ? (ai as any)[key] : undefined;
+    const hasP = pv !== undefined && pv !== null && String(pv).trim() !== '' && !(key==='price' && !(Number(pv)>0));
+    const hasA = av !== undefined && av !== null && String(av).trim() !== '' && !(key==='price' && !(Number(av)>0));
+    if (!hasP && hasA) (merged as any)[key] = av;
+  };
+  (['name','phone','address','product','qty','price','payment','source','note'] as const).forEach(take);
+  if (merged.phone) merged.phone = normalizePhone(String(merged.phone));
+  if (merged.qty !== undefined) merged.qty = Number(merged.qty) || 1;
+  if (merged.price !== undefined) {
+    const n = Number(String(merged.price).replace(/[^\d.]/g, ''));
+    merged.price = Number.isFinite(n) && n > 0 ? n : undefined;
+  }
+  finalizeParsed(merged);
+  if (primary.missing.length > 0 && ai?.confidence !== undefined) {
+    const aiConf = Math.max(0, Math.min(1, Number(ai.confidence) || 0));
+    merged.confidence = Number(Math.min(merged.confidence, aiConf || merged.confidence).toFixed(2));
+  }
+  return merged;
 }
 
 export function formatOrderPreview(o: ParsedOrder, statusNote?: string): string {
   const lines = [
-    'Order Draft (P1)',
+    'Order Draft',
     `Name: ${o.name || '-'}`,
     `Phone: ${o.phone || '-'}`,
     `Address: ${o.address || '-'}`,
     `Product: ${o.product || '-'}`,
     `Qty: ${o.qty ?? '-'}`,
     `Price: ${o.price ?? '-'}`,
-    `Source: ${o.source || 'Telegram'}`,
+    `Source: ${o.source || 'Meta'}`,
     `Note: ${o.note || '-'}`,
     `Missing: ${o.missing.length ? o.missing.join(', ') : 'none'}`,
   ];
   if (statusNote) lines.push('', statusNote);
-  lines.push('', 'Reply: CONFIRM to append, or CANCEL. To edit send: field: value');
+  lines.push('', 'CONFIRM bole save korun, CANCEL bole bad din. Edit: Phone: 01... / Address: ...');
   return lines.join('\n');
 }

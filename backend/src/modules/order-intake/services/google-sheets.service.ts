@@ -48,6 +48,14 @@ export class GoogleSheetsService {
     return data.access_token;
   }
 
+  private cell(v: unknown, guard = true, maxLen = 500): string {
+    const s = (v === undefined || v === null ? '' : String(v))
+      .replace(/[\r\n\t]+/g, ', ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return (guard && /^[=+\-@]/.test(s) ? `'${s}` : s).slice(0, maxLen);
+  }
+
   async appendOrder(order: ParsedOrder, meta: { messageId: string; chatId: string; status: string; confidence: number }) {
     const sheetId = this.sheetId;
     if (!sheetId) throw new Error('ORDER_INTAKE_GOOGLE_SHEET_ID missing');
@@ -56,20 +64,20 @@ export class GoogleSheetsService {
     const url = `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
     const row = [
       new Date().toISOString(),
-      order.source || 'Telegram',
-      String(meta.messageId),
-      String(meta.chatId),
-      order.name || '',
-      order.phone || '',
-      order.address || '',
-      order.product || '',
+      this.cell(order.source || 'Telegram', true, 60),
+      this.cell(meta.messageId, false, 50),
+      this.cell(meta.chatId, false, 50),
+      this.cell(order.name, true, 100),
+      this.cell(order.phone, false, 30),
+      this.cell(order.address, true, 500),
+      this.cell(order.product, true, 300),
       order.qty ?? 1,
       order.price ?? '',
-      order.payment || '',
-      order.note || '',
+      this.cell(order.payment, true, 60),
+      this.cell(order.note, true, 500),
       meta.confidence,
-      meta.status,
-      (order.rawText || '').slice(0, 1000),
+      this.cell(meta.status, true, 30),
+      this.cell(order.rawText, true, 1000),
     ];
     const res = await fetch(url, {
       method: 'POST',

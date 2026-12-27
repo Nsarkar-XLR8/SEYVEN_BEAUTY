@@ -1,0 +1,174 @@
+import { OrderIntakeService } from './order-intake.service';
+import { GeminiExtractError } from './gemini-order-extractor.service';
+import { GoogleSheetsService } from './google-sheets.service';
+
+const makeConfig = (values: Record<string, any>) => ({
+  get: (k: string) => values[k],
+});
+
+describe('OrderIntakeService (text-only)', () => {
+  let service: OrderIntakeService;
+  let prisma: any;
+  let sheets: any;
+  let tg: any;
+  let gemini: any;
+  let draftStore: any[];
+
+  beforeEach(() => {
+    draftStore = [];
+    prisma = {
+      orderIntakeDraft: {
+        findUnique: jest.fn(async ({ where }: any) => draftStore.find((d) =>
+          d.id === where.id || (where.chatId_messageId && d.chatId === where.chatId_messageId.chatId && d.messageId === where.chatId_messageId.messageId)) || null),
+        findFirst: jest.fn(async ({ where }: any) => draftStore.filter((d) => d.chatId === where.chatId).sort((a, b) => b.createdAt - a.createdAt)[0] || null),
+        create: jest.fn(async ({ data }: any) => {
+          const d = { id: `draft-${draftStore.length + 1}`, createdAt: Date.now(), ...data };
+          draftStore.push(d);
+          return d;
+        }),
+        update: jest.fn(async ({ where, data }: any) => {
+          const d = draftStore.find((x) => x.id === where.id);
+          if (d) Object.assign(d, data);
+          return d;
+        }),
+      },
+    };
+    sheets = { appendOrder: jest.fn(async () => 'ORDERS!A2:O2') };
+    tg = {
+      enabled: true,
+      chatId: '100',
+      isAllowedChat: (c: any) => String(c) === '100',
+      sendMessage: jest.fn(async () => ({ ok: true, messageId: 1 })),
+      answerCallbackQuery: jest.fn(async () => undefined),
+      editMessageReplyMarkup: jest.fn(async () => undefined),
+    };
+    gemini = { extractFromText: jest.fn(async () => null), extractFromImage: jest.fn() };
+    service = new OrderIntakeService(prisma, sheets, tg, gemini);
+  });
+
+  const msg = (text: string, extra: any = {}) => ({
+    update_id: 1,
+    message: { chat: { id: 100 }, message_id: 10, from: { id: 7 }, text, ...extra },
+  });
+
+  it('ignores photo without text in text-only mode', async () => {
+    const res = await service.handleUpdate({ update_id: 2, message: { chat: { id: 100 }, message_id: 11, photo: [{ file_id: 'x' }] } });
+    expect(res.ignored).toBe('text_only_media');
+    expect(gemini.extractFromImage).not.toHaveBeenCalled();
+    expect(tg.sendMessage.mock.calls[0][1]).toContain('Text-only mode');
+    expect(draftStore).toHaveLength(0);
+  });
+
+  it('parses clean template without calling Gemini and sends Confirm preview', async () => {
+    const text = 'Name: Rahim\nPhone: 01712345678\nAddress: Dhanmondi, Dhaka\nProduct: Serum\nQty: 2\nPrice: 1450\nSource: Meta';
+    await service.handleUpdate(msg(text));
+    expect(gemini.extractFromText).not.toHaveBeenCalled();
+    expect(draftStore[0].status).toBe('PARSED');
+    expect(draftStore[0].finalJson.phone).toBe('+8801712345678');
+    expect(draftStore[0].finalJson.price).toBe(1450);
+    expect(tg.sendMessage.mock.calls[0][1]).toContain('Confirm');
+  });
+
+  it('uses Gemini for messy text and merges missing fields', async () => {
+    gemini.extractFromText.mockResolvedValue({ name: 'Sadia Islam', address: 'Mirpur 10, Dhaka', product: 'Beauty Cream', confidence: 0.95 });
+    await service.handleUpdate(msg('sadia islam 01812345678 mirpur 10 dhaka beauty cream 2pcs cod 1200 tk'));
+    expect(gemini.extractFromText).toHaveBeenCalled();
+    expect(draftStore[0].status).toBe('PARSED');
+    expect(draftStore[0].finalJson.name).toBe('Sadia Islam');
+    expect(draftStore[0].finalJson.price).toBe(1200);
+    expect(draftStore[0].finalJson.phone).toBe('+8801812345678');
+  });
+
+  it('falls back to regex parse when Gemini fails and still shows preview', async () => {
+    gemini.extractFromText.mockRejectedValue(new GeminiExtractError('gemini_http_429: quota exceeded'));
+    await service.handleUpdate(msg('Name: Rahim\nPhone: 01712345678\nProduct: Serum'));
+    expect(draftStore[0].status).toBe('NEEDS_REVIEW');
+    expect(draftStore[0].errorMessage).toContain('gemini_http_429');
+    expect(tg.sendMessage.mock.calls[0][1]).toContain('Order Draft');
+  });
+
+  it('blocks multiple orders in one message', async () => {
+    await service.handleUpdate(msg('Rahim 01712345678 Dhaka Serum 500\nKarim 01812345678 Dhaka Cream 600'));
+    expect(draftStore[0].status).toBe('NEEDS_REVIEW');
+    expect(draftStore[0].errorMessage).toContain('MULTIPLE_ORDERS');
+    expect(gemini.extractFromText).not.toHaveBeenCalled();
+  });
+
+  it('dedupes identical text resent', async () => {
+    const text = 'Name: Rahim\nPhone: 01712345678\nAddress: Dhaka\nProduct: Serum\nPrice: 1000';
+    await service.handleUpdate(msg(text));
+    await service.handleUpdate(msg(text, { message_id: 12 }));
+    expect(draftStore).toHaveLength(1);
+  });
+
+  it('blocks confirm when required fields missing', async () => {
+    await service.handleUpdate(msg('Name: Rahim\nPhone: 01712345678'));
+    await service.confirmDraft(draftStore[0].id, '100');
+    expect(sheets.appendOrder).not.toHaveBeenCalled();
+    expect(draftStore[0].status).toBe('NEEDS_REVIEW');
+  });
+
+  it('appends clean draft to sheet and blocks double append', async () => {
+    const text = 'Name: Rahim\nPhone: 01712345678\nAddress: Dhanmondi, Dhaka\nProduct: Serum\nPrice: 1450';
+    await service.handleUpdate(msg(text));
+    const id = draftStore[0].id;
+    await service.confirmDraft(id, '100');
+    expect(sheets.appendOrder).toHaveBeenCalledTimes(1);
+    expect(draftStore[0].status).toBe('APPENDED');
+    await service.confirmDraft(id, '100');
+    expect(sheets.appendOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it('supports reply-based field edit', async () => {
+    const text = 'Name: Rahim\nAddress: Dhanmondi, Dhaka\nProduct: Serum\nPrice: 1450';
+    await service.handleUpdate(msg(text));
+    await service.handleUpdate(msg('Phone: 01712345678', { reply_to_message: { message_id: 10 } }));
+    expect(draftStore[0].status).toBe('PARSED');
+    expect(draftStore[0].finalJson.phone).toBe('+8801712345678');
+  });
+
+  it('/retry re-extracts from saved rawText', async () => {
+    gemini.extractFromText.mockResolvedValue({ address: 'Mirpur, Dhaka' });
+    await service.handleUpdate(msg('Name: Rahim\nPhone: 01712345678\nProduct: Serum\nPrice: 1000'));
+    gemini.extractFromText.mockClear();
+    await service.handleUpdate(msg('/retry', { message_id: 12 }));
+    expect(gemini.extractFromText).toHaveBeenCalledTimes(1);
+    expect(draftStore[0].status).toBe('PARSED');
+  });
+});
+
+describe('GoogleSheetsService cell sanitization', () => {
+  it('guards formula injection and keeps phone/chatId untouched', async () => {
+    const config = makeConfig({
+      ORDER_INTAKE_GOOGLE_SHEET_ID: 'sheet1',
+      ORDER_INTAKE_GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({ client_email: 'a@b.com', private_key: 'key' }),
+    });
+    const sheets = new GoogleSheetsService(config as any);
+    jest.spyOn(sheets as any, 'getAccessToken').mockResolvedValue('token');
+    const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({ updates: { updatedRange: 'ORDERS!A2:O2' } }),
+    } as any);
+    await sheets.appendOrder({
+      name: '=CMD|"/c calc"!A0',
+      phone: '+8801712345678',
+      address: 'Line1\nLine2',
+      product: 'Serum',
+      qty: 2,
+      price: 1450,
+      source: 'Meta',
+      note: '@SUM(1)',
+      rawText: 'raw',
+      missing: [],
+      confidence: 1,
+    }, { messageId: '10', chatId: '-100123', status: 'CONFIRMED', confidence: 1 });
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    const row = body.values[0];
+    expect(row[4]).toBe("'=CMD|\"/c calc\"!A0");
+    expect(row[5]).toBe('+8801712345678');
+    expect(row[6]).toBe('Line1, Line2');
+    expect(row[3]).toBe('-100123');
+    expect(row[11]).toBe("'@SUM(1)");
+    fetchMock.mockRestore();
+  });
+});

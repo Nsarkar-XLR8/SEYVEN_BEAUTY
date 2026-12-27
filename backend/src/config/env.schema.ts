@@ -93,7 +93,7 @@ export const envSchema = z.object({
   ORDER_INTAKE_TELEGRAM_WEBHOOK_SECRET: z.string().optional().default(''),
   ORDER_INTAKE_ADMIN_USER_IDS: z.string().optional().default(''),
   ORDER_INTAKE_GEMINI_API_KEY: z.string().optional().default(''),
-  ORDER_INTAKE_GEMINI_MODEL: z.string().optional().default('gemini-2.5-flash-lite'),
+  ORDER_INTAKE_GEMINI_MODEL: z.string().optional().default('gemini-3.5-flash-lite'),
   ORDER_INTAKE_GOOGLE_SHEET_ID: z.string().optional().default(''),
   ORDER_INTAKE_GOOGLE_SHEET_TAB: z.string().optional().default('ORDERS'),
   ORDER_INTAKE_GOOGLE_SERVICE_ACCOUNT_JSON: z.string().optional().default(''),

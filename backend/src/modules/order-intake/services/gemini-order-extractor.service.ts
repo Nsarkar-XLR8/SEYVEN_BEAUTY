@@ -70,7 +70,7 @@ export class GeminiOrderExtractorService {
   constructor(private readonly config: ConfigService) {}
 
   private get apiKey() { return this.config.get<string>('ORDER_INTAKE_GEMINI_API_KEY') || ''; }
-  private get model() { return this.config.get<string>('ORDER_INTAKE_GEMINI_MODEL') || 'gemini-2.5-flash-lite'; }
+  private get model() { return this.config.get<string>('ORDER_INTAKE_GEMINI_MODEL') || 'gemini-3.5-flash-lite'; }
 
   private parseJsonText(text: string): GeminiOrderExtract | null {
     if (!text) return null;
@@ -99,7 +99,7 @@ export class GeminiOrderExtractorService {
         temperature: 0.1,
         responseMimeType: 'application/json',
         maxOutputTokens: 2048,
-        ...(/2\.5|3\./.test(this.model) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+        ...(/3\./.test(this.model) ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } } : /2\.5/.test(this.model) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
       },
     };
     return this.callGemini(key, body);

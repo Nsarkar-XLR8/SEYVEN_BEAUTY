@@ -128,6 +128,12 @@ export class OrderIntakeService {
       } else {
         aiError = 'photo_file_id_missing';
       }
+    } else if (text && captionParsed.missing.length > 0) {
+      aiExtract = await this.gemini.extractFromText(text).catch((e) => {
+        aiError = e?.message || 'gemini_error';
+        return null;
+      });
+      if (!aiExtract) aiError = aiError || 'gemini_no_result';
     }
 
     if (!text && !aiExtract) {

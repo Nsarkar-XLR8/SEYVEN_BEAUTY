@@ -15,12 +15,12 @@
 
 const FIELD_ALIASES: Record<keyof Omit<ParsedOrder, 'missing' | 'confidence' | 'rawText' | 'qty' | 'price'>, string[]> = {
   name: ['name', 'customer', 'customer name', 'client'],
-  phone: ['phone', 'mobile', 'number', 'contact'],
-  address: ['address', 'addr', 'location'],
-  product: ['product', 'item', 'items', 'product name'],
+  phone: ['phone', 'mobile', 'number', 'contact', 'phone number'],
+  address: ['address', 'addr', 'location', 'delivery address', 'shipping address', 'customer address'],
+  product: ['product', 'item', 'items', 'product name', 'order item', 'order items'],
   payment: ['payment', 'payment method', 'method'],
   source: ['source', 'page', 'platform'],
-  note: ['note', 'notes', 'comment'],
+  note: ['note', 'notes', 'comment', 'district/zone', 'district', 'zone', 'area'],
 };
 
 function clean(v?: string) { return (v || '').replace(/\s+/g, ' ').trim(); }
@@ -44,16 +44,35 @@ export function parseOrderText(text?: string): ParsedOrder {
   const out: ParsedOrder = { missing: [], confidence: 0, rawText: raw };
 
   for (const line of lines) {
-    const m = line.match(/^([A-Za-z _\/-]{2,30})\s*[:\-]\s*(.+)$/);
+    const m = line.match(/^([A-Za-z _\/-]{2,40})\s*[:\-]\s*(.+)$/);
     if (!m) continue;
     const key = clean(m[1]).toLowerCase();
     const value = clean(m[2]);
     if (!value) continue;
     for (const [field, aliases] of Object.entries(FIELD_ALIASES)) {
-      if (aliases.includes(key)) (out as any)[field] = value;
+      if (aliases.includes(key)) {
+        if (field === 'note' && (out as any)[field]) (out as any)[field] = `${(out as any)[field]} | ${value}`;
+        else (out as any)[field] = value;
+      }
     }
     if (['qty', 'quantity'].includes(key)) out.qty = Number(value.replace(/[^\d.]/g, '')) || undefined;
-    if (['price', 'amount', 'total', 'total price'].includes(key)) out.price = Number(value.replace(/[^\d.]/g, '')) || undefined;
+    if (['price', 'amount', 'total', 'total price', 'cod amount', 'cod', 'grand total', 'total amount', 'payable', 'bill'].includes(key)) {
+      const n = Number(value.replace(/[^\d.]/g, ''));
+      if (Number.isFinite(n) && n > 0) out.price = n;
+    }
+    if (!out.qty) {
+      const q = value.match(/\bx\s*(\d{1,3})\b/i) || value.match(/\b(\d{1,3})\s*x\b/i);
+      if (q && ['product', 'item', 'items', 'product name', 'order item', 'order items'].includes(key)) out.qty = Number(q[1]) || out.qty;
+    }
+  }
+
+  // Fallback: pick COD amount/price from free-form text
+  if (!out.price) {
+    const m = raw.match(/(?:cod amount|cod|total(?: amount)?|grand total|payable|price)\s*[:\-]?\s*(?:bdt|tk|৳)?\s*([\d,]+(?:\.\d+)?)/i);
+    if (m) {
+      const n = Number(m[1].replace(/,/g, ''));
+      if (Number.isFinite(n) && n > 0) out.price = n;
+    }
   }
 
   if (out.phone) out.phone = normalizePhone(out.phone);

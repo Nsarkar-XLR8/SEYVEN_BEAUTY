@@ -25,6 +25,7 @@ import { SeoModule } from './modules/seo/seo.module';
 import { NewsletterModule } from './modules/newsletter/newsletter.module';
 import { SettingsModule } from './modules/settings/settings.module';
 import { MetaCapiModule } from './modules/meta-capi/meta-capi.module';
+import { OrderIntakeModule } from './modules/order-intake/order-intake.module';
 import { AppController } from './app.controller';
 
 @Module({
@@ -95,6 +96,7 @@ import { AppController } from './app.controller';
     NewsletterModule,
     SettingsModule,
     MetaCapiModule,
+    OrderIntakeModule,
   ],
 })
 export class AppModule {}

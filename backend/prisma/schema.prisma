@@ -1095,3 +1095,37 @@ model PlatformSetting {
   @@map("platform_settings")
 }
 
+enum OrderIntakeStatus {
+  RECEIVED
+  NEEDS_REVIEW
+  PARSED
+  CONFIRMED
+  APPENDED
+  FAILED
+  CANCELLED
+}
+
+model OrderIntakeDraft {
+  id             String            @id @default(uuid()) @db.Uuid
+  updateId       BigInt?           @unique @map("update_id")
+  chatId         String            @map("chat_id") @db.VarChar(50)
+  messageId      String            @map("message_id") @db.VarChar(50)
+  mediaGroupId   String?           @map("media_group_id") @db.VarChar(100)
+  senderId       String?           @map("sender_id") @db.VarChar(50)
+  rawText        String?           @map("raw_text")
+  captionText    String?           @map("caption_text")
+  extractedJson  Json?             @map("extracted_json")
+  finalJson      Json?             @map("final_json")
+  confidence     Decimal?          @db.Decimal(4, 3)
+  status         OrderIntakeStatus @default(RECEIVED)
+  sheetRowHash   String?           @map("sheet_row_hash") @db.VarChar(100)
+  errorMessage   String?           @map("error_message")
+  createdAt      DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@unique([chatId, messageId], map: "uq_order_intake_chat_message")
+  @@index([status, createdAt], map: "idx_order_intake_status_created")
+  @@index([mediaGroupId], map: "idx_order_intake_media_group")
+  @@map("order_intake_drafts")
+}
+

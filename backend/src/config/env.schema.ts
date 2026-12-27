@@ -86,6 +86,17 @@ export const envSchema = z.object({
   SMS_SENDER_MASK: z.string().default('SEYVEN'),
   SMS_QUIET_HOURS_ENABLED: z.preprocess((val: unknown) => val === 'true' || val === true, z.boolean()).default(true),
 
+  // Order Intake (Telegram -> Google Sheets) - isolated from existing notification bot
+  ORDER_INTAKE_ENABLED: z.preprocess((val: unknown) => val === 'true' || val === true, z.boolean()).default(false),
+  ORDER_INTAKE_TELEGRAM_BOT_TOKEN: z.string().optional().default(''),
+  ORDER_INTAKE_TELEGRAM_CHAT_ID: z.string().optional().default(''),
+  ORDER_INTAKE_TELEGRAM_WEBHOOK_SECRET: z.string().optional().default(''),
+  ORDER_INTAKE_ADMIN_USER_IDS: z.string().optional().default(''),
+  ORDER_INTAKE_GEMINI_API_KEY: z.string().optional().default(''),
+  ORDER_INTAKE_GOOGLE_SHEET_ID: z.string().optional().default(''),
+  ORDER_INTAKE_GOOGLE_SHEET_TAB: z.string().optional().default('ORDERS'),
+  ORDER_INTAKE_GOOGLE_SERVICE_ACCOUNT_JSON: z.string().optional().default(''),
+
   // Meta WhatsApp Business Cloud API Configurations
   WHATSAPP_API_URL: z.string().default('https://graph.facebook.com/v20.0'),
   WHATSAPP_PHONE_NUMBER_ID: z.string().default('mock_wa_phone_number_id_2026'),

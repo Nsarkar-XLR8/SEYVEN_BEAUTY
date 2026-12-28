@@ -26,10 +26,16 @@ export class OrderIntakeService {
   private normalizeText(s?: string) { return (s || '').trim(); }
   private maskPhone(p?: string) { const s = (p || '').replace(/\s+/g, ''); return s.length < 6 ? s : s.slice(0, 4) + '****' + s.slice(-2); }
   private isEditableStatus(status?: string) {
-    return !status || !['APPENDED', 'CANCELLED', 'CONFIRMED'].includes(status);
+    return !status || !['CANCELLED', 'CONFIRMED'].includes(status);
   }
   private previewKeyboard(draftId: string, disabled = false, status?: string) {
     if (disabled || !this.isEditableStatus(status)) return { inline_keyboard: [] };
+    if (status === 'APPENDED') {
+      return { inline_keyboard: [[
+        { text: '✏️ Edit Sheet', callback_data: `edit:${draftId}` },
+        { text: '⛔ Void', callback_data: `void:${draftId}` },
+      ]] };
+    }
     return { inline_keyboard: [
       [
         { text: '✅ Confirm', callback_data: `confirm:${draftId}` },
@@ -483,18 +489,95 @@ export class OrderIntakeService {
     return { ok: !!applied, status };
   }
 
+  private async applySheetEdit(draft: any, patchText: string, chatId: string, replyToMessageId?: number) {
+    const range = String(draft.sheetRowHash || '');
+    if (!/^[A-Za-z0-9_ ]+![A-Z]+\d+:[A-Z]+\d+$/.test(range)) {
+      await this.tg.sendMessage(chatId, 'Sheet row reference pawa jay ni; /status dekhe check korun.');
+      return { ok: false };
+    }
+    const existing = (draft.finalJson as ParsedOrder) || parseOrderText(draft.rawText || '');
+    const applied = await this.applySemanticPatch(existing, patchText);
+    if (!applied) {
+      await this.tg.sendMessage(chatId, 'Kono change pawa gailo na. Likho (example: Price: 2600 / Qty: 3 / Delivery: 80 / Address: ...).', {
+        reply_markup: this.previewKeyboard(draft.id, false, 'APPENDED'),
+      });
+      return { ok: false };
+    }
+    try {
+      const ref = await this.sheets.updateRow(range, applied.next, {
+        status: 'CONFIRMED',
+        confidence: Number(draft.confidence || applied.next.confidence || 0),
+      });
+      const history = Array.isArray((draft.extractedJson as any)?.sheetEditHistory)
+        ? (draft.extractedJson as any).sheetEditHistory : [];
+      await this.prisma.orderIntakeDraft.update({
+        where: { id: draft.id },
+        data: {
+          rawText: applied.auditText,
+          extractedJson: {
+            ...(draft.extractedJson || {}),
+            sheetEdited: true,
+            sheetEditHistory: [...history, { at: new Date().toISOString(), patchText, changes: applied.changes }],
+          } as any,
+          finalJson: applied.next as any,
+          confidence: new Prisma.Decimal(Number.isFinite(applied.next.confidence) ? applied.next.confidence : 0),
+          sheetRowHash: String(ref).slice(0, 100),
+          errorMessage: null,
+        },
+      });
+      this.pendingEdit.delete(chatId);
+      const preview = formatOrderPreview(applied.next, `Sheet row ${ref} updated. Confirm korar dorkar nai.`);
+      await this.tg.sendMessage(chatId, `✅ Sheet row ${ref} updated.\nChanged: ${applied.changes.join(' | ')}\n\n${preview}`, {
+        reply_to_message_id: replyToMessageId || Number(draft.messageId),
+        reply_markup: this.previewKeyboard(draft.id, false, 'APPENDED'),
+      });
+      return { ok: true, ref };
+    } catch (e: any) {
+      this.logger.warn(`sheet row update failed draft=${draft.id}: ${e?.message || e}`);
+      await this.tg.sendMessage(chatId, `❌ Sheet update fail: ${e?.message || 'unknown error'}. Again likho ba Void korun.`, {
+        reply_markup: this.previewKeyboard(draft.id, false, 'APPENDED'),
+      });
+      return { ok: false };
+    }
+  }
+
+  private async voidDraft(draft: any, chatId: string) {
+    const range = String(draft.sheetRowHash || '');
+    if (!/^[A-Za-z0-9_ ]+![A-Z]+\d+:[A-Z]+\d+$/.test(range)) {
+      await this.tg.sendMessage(chatId, 'Sheet row reference pawa jay ni; /status dekhe check korun.');
+      return;
+    }
+    if (String((draft.extractedJson as any)?.voided || '').length) {
+      await this.tg.sendMessage(chatId, 'Ei row already VOID hoyeche.');
+      return;
+    }
+    try {
+      const ref = await this.sheets.voidRow(range, 'operator void from Telegram');
+      await this.prisma.orderIntakeDraft.update({
+        where: { id: draft.id },
+        data: { status: 'CANCELLED', errorMessage: `VOIDED ${ref}`, extractedJson: { ...(draft.extractedJson || {}), voided: ref } as any },
+      });
+      this.pendingEdit.delete(chatId);
+      await this.tg.sendMessage(chatId, `⛔ Sheet row ${ref}-e VOID mark hoyeche. Ekhon ekhi Order ID abar pathale notun row add hobe.`);
+    } catch (e: any) {
+      this.logger.warn(`sheet void failed draft=${draft.id}: ${e?.message || e}`);
+      await this.tg.sendMessage(chatId, `❌ Void fail: ${e?.message || 'unknown error'}`);
+    }
+  }
+
   async handleTextCommand(message: any) {
     const chatId = String(message.chat?.id);
     if (!this.tg.isAllowedChat(chatId)) return;
     const text = this.normalizeText(message.text || '');
     if (!text) return;
     const lower = text.toLowerCase();
-    if (lower === 'confirm' || lower === 'cancel' || lower.startsWith('/')) this.pendingEdit.delete(chatId);
+    if (lower === 'confirm' || lower === 'cancel' || lower === 'void' || lower.startsWith('/')) this.pendingEdit.delete(chatId);
 
     if (lower.startsWith('/status')) {
       const last = await this.prisma.orderIntakeDraft.findFirst({ where: { chatId }, orderBy: { createdAt: 'desc' } }).catch(() => null);
       if (!last) { await this.tg.sendMessage(chatId, 'No draft found.'); return; }
-      await this.tg.sendMessage(chatId, `Last draft\nID: ${last.id}\nStatus: ${last.status}\nMissing: ${((last.finalJson as any)?.missing || []).join(', ') || 'none'}\nError: ${last.errorMessage || '-'}`);
+      const row = last.sheetRowHash ? `\nSheet Row: ${last.sheetRowHash}` : '';
+      await this.tg.sendMessage(chatId, `Last draft\nID: ${last.id}\nStatus: ${last.status}${row}\nMissing: ${((last.finalJson as any)?.missing || []).join(', ') || 'none'}\nError: ${last.errorMessage || '-'}`);
       return;
     }
 
@@ -520,6 +603,13 @@ export class OrderIntakeService {
       return;
     }
 
+    if (lower === 'void') {
+      const last = await this.prisma.orderIntakeDraft.findFirst({ where: { chatId, status: 'APPENDED' as any }, orderBy: { createdAt: 'desc' } }).catch(() => null);
+      if (!last) { await this.tg.sendMessage(chatId, 'Void korar moto appended order nai.'); return; }
+      await this.voidDraft(last, chatId);
+      return;
+    }
+
     const pendingId = this.getPendingEdit(chatId);
     const replyTo = message.reply_to_message?.message_id;
     const isEditContext = !!pendingId || (replyTo !== undefined && !lower.startsWith('/'));
@@ -531,13 +621,15 @@ export class OrderIntakeService {
         draft = await this.prisma.orderIntakeDraft.findUnique({ where: { chatId_messageId: { chatId, messageId: String(replyTo) } } as any }).catch(() => null);
       }
       if (!draft) {
-        draft = await this.prisma.orderIntakeDraft.findFirst({ where: { chatId, status: { in: ['PARSED', 'NEEDS_REVIEW', 'FAILED'] as any } }, orderBy: { createdAt: 'desc' } }).catch(() => null);
+        draft = await this.prisma.orderIntakeDraft.findFirst({ where: { chatId, status: { in: ['PARSED', 'NEEDS_REVIEW', 'FAILED', 'APPENDED'] as any } }, orderBy: { createdAt: 'desc' } }).catch(() => null);
       }
       if (draft) {
-        if (this.isEditableStatus(draft.status)) {
+        if (draft.status === 'APPENDED') {
+          await this.applySheetEdit(draft, text, chatId, replyTo ? Number(replyTo) : undefined);
+        } else if (this.isEditableStatus(draft.status)) {
           await this.applyEdit(draft, text, chatId, replyTo ? Number(replyTo) : undefined);
         } else {
-          await this.tg.sendMessage(chatId, 'Ei order already Sheet-e append hoyeche; Telegram theke edit kora jabe na.');
+          await this.tg.sendMessage(chatId, 'Ei draft edit kora jabe na.');
         }
         return;
       }
@@ -614,8 +706,13 @@ export class OrderIntakeService {
     }
     try {
       const ref = await this.sheets.appendOrder(parsed, { messageId: draft.messageId, chatId: draft.chatId, status: 'CONFIRMED', confidence: Number(draft.confidence || parsed.confidence || 0) });
+      if (ref && typeof ref === 'object' && (ref as any).duplicate) {
+        await this.prisma.orderIntakeDraft.update({ where: { id: draft.id }, data: { status: 'CANCELLED', errorMessage: String((ref as any).reason) } });
+        await this.tg.sendMessage(chatId, `⚠️ ${(ref as any).reason}`);
+        return;
+      }
       await this.prisma.orderIntakeDraft.update({ where: { id: draft.id }, data: { status: 'APPENDED', sheetRowHash: String(ref).slice(0, 100), errorMessage: null } });
-      await this.tg.sendMessage(chatId, `✅ Google Sheet e append hoyeche. (${String(ref)})`);
+      await this.tg.sendMessage(chatId, `✅ Google Sheet e append hoyeche. (${String(ref)})`, { reply_markup: this.previewKeyboard(draft.id, false, 'APPENDED') });
     } catch (e: any) {
       this.logger.warn(`sheet append failed draft=${draft.id}: ${e?.message || e}`);
       await this.prisma.orderIntakeDraft.update({ where: { id: draft.id }, data: { status: 'FAILED', errorMessage: e?.message || 'Sheet append failed' } });
@@ -625,7 +722,7 @@ export class OrderIntakeService {
 
   async cancelDraft(draftId: string, chatId: string) {
     const draft = await this.prisma.orderIntakeDraft.findUnique({ where: { id: draftId } }).catch(() => null);
-    if (draft?.status === 'APPENDED') { await this.tg.sendMessage(chatId, 'Already appended, cancel kora jabe na.'); return; }
+    if (draft?.status === 'APPENDED') { await this.tg.sendMessage(chatId, 'Already appended, cancel kora jabe na. Sheet row bad dite Void chapun ba `void` likho.'); return; }
     await this.prisma.orderIntakeDraft.update({ where: { id: draftId }, data: { status: 'CANCELLED' } }).catch(() => null);
     await this.tg.sendMessage(chatId, 'Draft cancelled. No row added.');
   }
@@ -636,7 +733,7 @@ export class OrderIntakeService {
     const data = String(callback.data || '');
     const id = callback.id;
     const [action, draftId] = data.split(':');
-    if (!draftId || !['confirm', 'cancel', 'edit', 'retry'].includes(action)) {
+    if (!draftId || !['confirm', 'cancel', 'edit', 'retry', 'void'].includes(action)) {
       await this.tg.answerCallbackQuery(id, 'Unknown action');
       return;
     }
@@ -651,11 +748,16 @@ export class OrderIntakeService {
       this.pendingEdit.delete(chatId);
       await this.tg.answerCallbackQuery(id, 'Cancelling...');
       await this.cancelDraft(draftId, chatId);
+    } else if (action === 'void') {
+      await this.tg.answerCallbackQuery(id, 'Voiding sheet row...');
+      await this.voidDraft(draft, chatId);
     } else if (action === 'edit') {
       this.setPendingEdit(chatId, draftId);
       await this.tg.answerCallbackQuery(id, 'Edit mode on');
       await this.tg.sendMessage(chatId,
-        'Edit mode: ki change korbo likho (example: Price: 2600 / Qty: 3 / Qty: 3 pcs / Address: ... / Blue Serum x2). Reply diye-o change korte paro.',
+        draft.status === 'APPENDED'
+          ? 'Edit mode (Sheet row update): ki change korbo likho (example: Price: 2600 / Qty: 3 / Delivery: 80 / Address: ...). Reply diye-o change korte paro.'
+          : 'Edit mode: ki change korbo likho (example: Price: 2600 / Qty: 3 / Qty: 3 pcs / Address: ... / Blue Serum x2). Reply diye-o change korte paro.',
         { reply_to_message_id: msgId ? Number(msgId) : undefined });
     } else if (action === 'retry') {
       await this.tg.answerCallbackQuery(id, 'Re-extracting...');

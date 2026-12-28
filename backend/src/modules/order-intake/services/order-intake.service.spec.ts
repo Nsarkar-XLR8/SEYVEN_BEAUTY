@@ -44,7 +44,11 @@ describe('OrderIntakeService (text-only)', () => {
         }),
       },
     };
-    sheets = { appendOrder: jest.fn(async () => 'ORDERS!A2:O2') };
+    sheets = {
+      appendOrder: jest.fn(async () => 'ORDERS!A2:O2'),
+      updateRow: jest.fn(async (range: string) => range),
+      voidRow: jest.fn(async (range: string) => range),
+    };
     tg = {
       enabled: true,
       chatId: '100',
@@ -238,6 +242,47 @@ describe('OrderIntakeService (text-only)', () => {
     expect(tg.sendMessage.mock.calls[2][1]).toContain('Draft updated.');
   });
 
+  it('post-append Edit Sheet updates existing row and recalculates total', async () => {
+    const text = 'Name: Tanvir\nPhone: 01712345678\nAddress: Narayanganj\nProduct: Serum\nQty: 1\nSubtotal: 2400\nDelivery Charge: 120\nTotal Payable: 2520\nOrder ID: #SYV-2026-1042';
+    await service.handleUpdate(msg(text));
+    await service.confirmDraft(draftStore[0].id, '100');
+    expect(draftStore[0].status).toBe('APPENDED');
+    expect(draftStore[0].sheetRowHash).toBe('ORDERS!A2:O2');
+
+    await service.handleUpdate({ callback_query: { id: 'cb1', data: `edit:${draftStore[0].id}`, message: { chat: { id: 100 }, message_id: 11 } } });
+    expect(tg.sendMessage.mock.calls[2][1]).toContain('Edit mode (Sheet row update)');
+
+    await service.handleUpdate(msg('Delivery: 80', { message_id: 12 }));
+    expect(sheets.updateRow).toHaveBeenCalledTimes(1);
+    expect(sheets.updateRow.mock.calls[0][0]).toBe('ORDERS!A2:O2');
+    expect(sheets.updateRow.mock.calls[0][1].deliveryCharge).toBe(80);
+    expect(sheets.updateRow.mock.calls[0][1].price).toBe(2480);
+    expect(draftStore[0].status).toBe('APPENDED');
+    expect(draftStore[0].finalJson.price).toBe(2480);
+    expect(tg.sendMessage.mock.calls[3][1]).toContain('Sheet row ORDERS!A2:O2 updated');
+    expect(tg.sendMessage.mock.calls[3][2].reply_markup.inline_keyboard[0][0].text).toBe('✏️ Edit Sheet');
+  });
+
+  it('post-append Void marks row VOID and blocks duplicate append after void', async () => {
+    const text = 'Name: Tanvir\nPhone: 01712345678\nAddress: Narayanganj\nProduct: Serum\nPrice: 1000\nOrder ID: #SYV-2026-1042';
+    await service.handleUpdate(msg(text));
+    const draftId = draftStore[0].id;
+    await service.confirmDraft(draftId, '100');
+    await service.handleUpdate({ callback_query: { id: 'cb1', data: `void:${draftId}`, message: { chat: { id: 100 }, message_id: 11 } } });
+    expect(sheets.voidRow).toHaveBeenCalledWith('ORDERS!A2:O2', 'operator void from Telegram');
+    expect(draftStore[0].status).toBe('CANCELLED');
+    expect(draftStore[0].errorMessage).toContain('VOIDED');
+  });
+
+  it('blocks duplicate Order ID append without writing a second row', async () => {
+    sheets.appendOrder.mockResolvedValue({ duplicate: true, ref: 'ORDERS!A2:O2', reason: 'Already appended for #SYV-2026-1042 (ORDERS!A2:O2). Notun row add kori ni.' });
+    const text = 'Name: Tanvir\nPhone: 01712345678\nAddress: Narayanganj\nProduct: Serum\nPrice: 1000\nOrder ID: #SYV-2026-1042';
+    await service.handleUpdate(msg(text));
+    await service.confirmDraft(draftStore[0].id, '100');
+    expect(draftStore[0].status).toBe('CANCELLED');
+    expect(tg.sendMessage.mock.calls[1][1]).toContain('Already appended for #SYV-2026-1042');
+  });
+
   it('/retry re-extracts from saved rawText', async () => {
     gemini.extractFromText.mockResolvedValue({ address: 'Mirpur, Dhaka' });
     await service.handleUpdate(msg('Name: Rahim\nPhone: 01712345678\nProduct: Serum\nPrice: 1000'));
@@ -289,6 +334,72 @@ describe('GoogleSheetsService cell sanitization', () => {
     expect(row[11]).toContain('Delivery: 120');
     expect(row[11]).toContain('Subtotal: 2400');
     expect(row[11]).toContain('Total Payable: 2520');
+    fetchMock.mockRestore();
+  });
+
+  it('detects duplicate Order ID on existing non-void row and skips append', async () => {
+    const config = makeConfig({
+      ORDER_INTAKE_GOOGLE_SHEET_ID: 'sheet1',
+      ORDER_INTAKE_GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({ client_email: 'a@b.com', private_key: 'key' }),
+    });
+    const sheets = new GoogleSheetsService(config as any);
+    jest.spyOn(sheets as any, 'getAccessToken').mockResolvedValue('token');
+    const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({ values: [
+        ['Timestamp', 'Source'],
+        ['2026-12-28T05:00:00Z', 'Meta', '43', '100', 'Tanvir', "'+8801712345678", 'Narayanganj', 'Serum', 1, 2520, 'COD', 'Order ID: #SYV-2026-1042 | Delivery: 120 | Subtotal: 2400 | Total Payable: 2520', 1, 'CONFIRMED', 'raw'],
+      ] }),
+    } as any);
+    const res = await sheets.appendOrder({
+      name: 'Tanvir', phone: '+8801712345678', address: 'Narayanganj', product: 'Serum',
+      qty: 1, price: 2520, source: 'Meta', orderId: '#SYV-2026-1042',
+      deliveryCharge: 120, subtotal: 2400, totalPayable: 2520, missing: [], confidence: 1,
+    }, { messageId: '46', chatId: '100', status: 'CONFIRMED', confidence: 1 });
+    expect(res).toEqual({ duplicate: true, ref: 'ORDERS!A2:O2', reason: 'Already appended for #SYV-2026-1042 (ORDERS!A2:O2). Notun row add kori ni.' });
+    expect(fetchMock.mock.calls.some((c: any) => String(c?.[0] || '').includes(':append'))).toBe(false);
+    fetchMock.mockRestore();
+  });
+
+  it('updates a specific row preserving identity columns and verifies read-back; voidRow marks VOID', async () => {
+    const config = makeConfig({
+      ORDER_INTAKE_GOOGLE_SHEET_ID: 'sheet1',
+      ORDER_INTAKE_GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({ client_email: 'a@b.com', private_key: 'key' }),
+    });
+    const sheets = new GoogleSheetsService(config as any);
+    jest.spyOn(sheets as any, 'getAccessToken').mockResolvedValue('token');
+    let storedRow: any[] = ['2026-12-28T05:00:00Z', 'Meta', '46', '100', 'Tanvir', "'+8801712345678", 'Narayanganj', 'Serum', 2, 2520, 'COD', 'Order ID: #SYV-2026-1042 | Delivery: 120 | Subtotal: 2400 | Total Payable: 2520', 1, 'CONFIRMED', 'raw'];
+    let lastPut: any[] = [];
+    const okJson = (data: any) => ({ ok: true, json: async () => data });
+    const fetchMock = jest.spyOn(global, 'fetch').mockImplementation((async (url: any, init: any) => {
+      const method = String(init?.method || 'GET').toUpperCase();
+      if (method === 'PUT') {
+        lastPut = JSON.parse(String(init.body)).values[0];
+        storedRow = [...lastPut];
+        return okJson({ updatedRange: 'ORDERS!A2:O2' });
+      }
+      return okJson({ values: [storedRow] });
+    }) as any);
+
+    const ref = await sheets.updateRow('ORDERS!A2:O2', {
+      name: 'Tanvir', phone: '+8801712345678', address: 'Narayanganj', product: 'Serum',
+      qty: 2, price: 2480, subtotal: 2400, deliveryCharge: 80, totalPayable: 2480,
+      source: 'Meta', payment: 'COD', orderId: '#SYV-2026-1042', rawText: 'raw', missing: [], confidence: 1,
+    }, { status: 'CONFIRMED', confidence: 1 });
+    expect(ref).toBe('ORDERS!A2:O2');
+    expect(lastPut[0]).toBe('2026-12-28T05:00:00Z');
+    expect(lastPut[2]).toBe('46');
+    expect(lastPut[3]).toBe('100');
+    expect(lastPut[5]).toBe("'+8801712345678");
+    expect(lastPut[9]).toBe(2480);
+    expect(lastPut[11]).toContain('Delivery: 80');
+    expect(lastPut[11]).not.toContain('Delivery: 120');
+    expect(lastPut[13]).toBe('CONFIRMED');
+
+    const voidRef = await sheets.voidRow('ORDERS!A2:O2', 'test void');
+    expect(voidRef).toBe('ORDERS!A2:O2');
+    expect(storedRow[13]).toBe('VOID');
+    expect(storedRow[11]).toContain('VOID: test void');
     fetchMock.mockRestore();
   });
 });

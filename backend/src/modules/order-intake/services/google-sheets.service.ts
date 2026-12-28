@@ -3,6 +3,20 @@ import { ConfigService } from '@nestjs/config';
 import { createSign } from 'crypto';
 import { ParsedOrder } from '../order-intake.parser';
 
+export interface DuplicateAppendResult {
+  duplicate: true;
+  ref: string;
+  reason: string;
+}
+
+export interface SheetRowMeta {
+  messageId: string;
+  chatId: string;
+  status: string;
+  confidence: number;
+  timestamp?: string;
+}
+
 @Injectable()
 export class GoogleSheetsService {
   private readonly logger = new Logger(GoogleSheetsService.name);
@@ -56,27 +70,8 @@ export class GoogleSheetsService {
     return (guard && /^[=+\-@]/.test(s) ? `'${s}` : s).slice(0, maxLen);
   }
 
-  async appendOrder(order: ParsedOrder, meta: { messageId: string; chatId: string; status: string; confidence: number }) {
-    const sheetId = this.sheetId;
-    if (!sheetId) throw new Error('ORDER_INTAKE_GOOGLE_SHEET_ID missing');
-    const token = await this.getAccessToken();
-    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
-
-    const idRange = encodeURIComponent(`${this.tab}!C:D`);
-    const existingRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${idRange}`, {
-      headers,
-      signal: AbortSignal.timeout(15000),
-    });
-    if (existingRes.ok) {
-      const existing: any = await existingRes.json().catch(() => ({}));
-      const rows: string[][] = existing.values || [];
-      const rowIndex = rows.findIndex((r) => String(r[0] ?? '').trim() === String(meta.messageId) && String(r[1] ?? '').trim() === String(meta.chatId));
-      if (rowIndex >= 0) return `${this.tab}!A${rowIndex + 1}:O${rowIndex + 1}`;
-    }
-
-    const range = encodeURIComponent(`${this.tab}!A:O`);
-    const url = `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
-    // Build a complete, format-independent note for sheet traceability.
+  private buildOrderNote(order: ParsedOrder): string {
+    // Complete, format-independent note for sheet traceability.
     const noteParts: string[] = [];
     const pushUnique = (value: string) => {
       const text = this.cell(value, true, 200);
@@ -96,10 +91,12 @@ export class GoogleSheetsService {
     if (anyOrder.totalPayable !== undefined && anyOrder.totalPayable !== null && !noteParts.some((n) => /^(total payable|collect)\s*:/i.test(n))) {
       pushUnique(`Total Payable: ${anyOrder.totalPayable}`);
     }
-    const note = noteParts.join(' | ');
+    return this.cell(noteParts.join(' | '), true, 500);
+  }
 
-    const row = [
-      new Date().toISOString(),
+  private buildOrderRow(order: ParsedOrder, meta: SheetRowMeta): any[] {
+    return [
+      meta.timestamp || new Date().toISOString(),
       this.cell(order.source || 'Telegram', true, 60),
       this.cell(meta.messageId, false, 50),
       this.cell(meta.chatId, false, 50),
@@ -110,11 +107,58 @@ export class GoogleSheetsService {
       order.qty ?? 1,
       order.price ?? '',
       this.cell(order.payment, true, 60),
-      this.cell(note, true, 500),
+      this.buildOrderNote(order),
       meta.confidence,
       this.cell(meta.status, true, 30),
       this.cell(order.rawText, true, 1000),
     ];
+  }
+
+  private extractOrderId(note?: string): string | undefined {
+    const m = String(note || '').match(/Order ID:\s*([^\s|]+)/i);
+    return m ? m[1].trim().replace(/^'/, '') : undefined;
+  }
+
+  private parseRange(range: string): { tab: string; row: number } | null {
+    const m = String(range || '').match(/^(?:([^!]+)!)?[A-Z]+(\d+):[A-Z]+(\d+)$/i);
+    if (!m) return null;
+    const start = Number(m[2]);
+    const end = Number(m[3]);
+    if (!start || start !== end) return null;
+    return { tab: m[1] || this.tab, row: start };
+  }
+
+  async appendOrder(order: ParsedOrder, meta: SheetRowMeta): Promise<string | DuplicateAppendResult> {
+    const sheetId = this.sheetId;
+    if (!sheetId) throw new Error('ORDER_INTAKE_GOOGLE_SHEET_ID missing');
+    const token = await this.getAccessToken();
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+    const readRange = encodeURIComponent(`${this.tab}!A:O`);
+    const existingRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${readRange}`, {
+      headers,
+      signal: AbortSignal.timeout(15000),
+    });
+    const rows: string[][] = existingRes.ok ? ((await existingRes.json().catch(() => ({}))) as any).values || [] : [];
+    const rowIndex = rows.findIndex((r) => String(r[2] ?? '').trim() === String(meta.messageId) && String(r[3] ?? '').trim() === String(meta.chatId));
+    if (rowIndex >= 0) return `${this.tab}!A${rowIndex + 1}:O${rowIndex + 1}`;
+
+    const orderId = (order as any).orderId ? String((order as any).orderId).trim() : '';
+    if (orderId) {
+      const dupIndex = rows.findIndex((r) => {
+        const status = String(r[13] ?? '').trim().toUpperCase();
+        if (status === 'VOID' || status === 'CANCELLED') return false;
+        return this.extractOrderId(r[11])?.toLowerCase() === orderId.toLowerCase();
+      });
+      if (dupIndex >= 0) {
+        const ref = `${this.tab}!A${dupIndex + 1}:O${dupIndex + 1}`;
+        return { duplicate: true, ref, reason: `Already appended for ${orderId} (${ref}). Notun row add kori ni.` };
+      }
+    }
+
+    const range = encodeURIComponent(`${this.tab}!A:O`);
+    const url = `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
+    const row = this.buildOrderRow(order, meta);
     const res = await fetch(url, {
       method: 'POST',
       headers,
@@ -127,5 +171,77 @@ export class GoogleSheetsService {
       throw new Error(`Sheets append failed: ${data?.error?.message || res.status}`);
     }
     return data?.updates?.updatedRange || true;
+  }
+
+  private async readRow(sheetId: string, headers: Record<string, string>, parsed: { tab: string; row: number }): Promise<string[]> {
+    const range = encodeURIComponent(`${parsed.tab}!A${parsed.row}:O${parsed.row}`);
+    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}`, {
+      headers,
+      signal: AbortSignal.timeout(15000),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(`Sheets read failed: ${data?.error?.message || res.status}`);
+    return (data?.values?.[0] || []) as string[];
+  }
+
+  private async writeRow(sheetId: string, headers: Record<string, string>, parsed: { tab: string; row: number }, row: any[]): Promise<string> {
+    const range = encodeURIComponent(`${parsed.tab}!A${parsed.row}:O${parsed.row}`);
+    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}?valueInputOption=USER_ENTERED`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ values: [row] }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      this.logger.warn(`Sheets update failed: ${res.status} ${JSON.stringify(data)}`);
+      throw new Error(`Sheets update failed: ${data?.error?.message || res.status}`);
+    }
+    return `${parsed.tab}!A${parsed.row}:O${parsed.row}`;
+  }
+
+  async updateRow(range: string, order: ParsedOrder, meta: { status?: string; confidence?: number } = {}): Promise<string> {
+    const sheetId = this.sheetId;
+    if (!sheetId) throw new Error('ORDER_INTAKE_GOOGLE_SHEET_ID missing');
+    const parsed = this.parseRange(range);
+    if (!parsed) throw new Error(`Invalid sheet row range: ${range}`);
+    const token = await this.getAccessToken();
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+    const existing = await this.readRow(sheetId, headers, parsed);
+    const row = this.buildOrderRow(order, {
+      messageId: String(existing[2] ?? ''),
+      chatId: String(existing[3] ?? ''),
+      timestamp: String(existing[0] || '') || undefined,
+      status: meta.status || String(existing[13] || 'CONFIRMED'),
+      confidence: meta.confidence ?? Number(existing[12]) ?? 0,
+    });
+    const ref = await this.writeRow(sheetId, headers, parsed, row);
+
+    // read-back verify critical business cells
+    const fresh = await this.readRow(sheetId, headers, parsed);
+    for (const idx of [4, 5, 6, 7, 8, 9, 10, 11, 13]) {
+      if (String(fresh[idx] ?? '').trim() !== String(row[idx] ?? '').trim()) {
+        throw new Error(`Sheet row verification failed at column ${idx} (${ref})`);
+      }
+    }
+    return ref;
+  }
+
+  async voidRow(range: string, reason = 'void'): Promise<string> {
+    const sheetId = this.sheetId;
+    if (!sheetId) throw new Error('ORDER_INTAKE_GOOGLE_SHEET_ID missing');
+    const parsed = this.parseRange(range);
+    if (!parsed) throw new Error(`Invalid sheet row range: ${range}`);
+    const token = await this.getAccessToken();
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+    const existing = await this.readRow(sheetId, headers, parsed);
+    const note = this.cell(`${String(existing[11] || '').replace(/^'/, '')} | VOID: ${reason}`, true, 500);
+    const row = [...existing];
+    while (row.length < 15) row.push('');
+    row[11] = note;
+    row[13] = 'VOID';
+    return this.writeRow(sheetId, headers, parsed, row);
   }
 }

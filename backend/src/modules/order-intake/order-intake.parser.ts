@@ -131,8 +131,17 @@ function normalizeKey(raw: string): string {
   return clean(raw).toLowerCase().replace(/[._#]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+const CANONICAL_KEYS: Record<string, string> = {
+  name: 'name', phone: 'phone', address: 'address', product: 'product', items: 'items',
+  qty: 'qty', price: 'price', totalpayable: 'price',
+  subtotal: 'subtotal', deliverycharge: 'deliveryCharge', orderid: 'orderId',
+  payment: 'payment', source: 'source', note: 'note',
+};
+
 export function canonicalFieldKey(raw: string): string {
+  if (CANONICAL_KEYS[raw]) return CANONICAL_KEYS[raw];
   const key = normalizeKey(raw);
+  if (CANONICAL_KEYS[key]) return CANONICAL_KEYS[key];
   if (['items', 'item', 'product list', 'item list'].includes(key)) return 'items';
   for (const [field, aliases] of Object.entries(FIELD_ALIASES)) {
     if (aliases.includes(key)) return field;

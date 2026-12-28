@@ -199,6 +199,23 @@ describe('OrderIntakeService (text-only)', () => {
     expect(appended.price).toBe(2600);
   });
 
+  it('reply edit updates delivery charge and recalculates total payable', async () => {
+    const text = 'Items Ordered:\n1. Moisturizer - Qty: 1 | 750\n2. Blue Serum - Qty: 1 | 1650\nSubtotal: 2,400\nDelivery Charge: 120\nTotal Payable: 2,520\nName: Tanvir Ahmed\nPhone: 01712-345678\nAddress: Chashara, Narayanganj';
+    await service.handleUpdate(msg(text));
+    expect(draftStore[0].finalJson.deliveryCharge).toBe(120);
+
+    await service.handleUpdate(msg('Delivery: 80', { message_id: 11, reply_to_message: { message_id: 10 } }));
+    expect(draftStore[0].finalJson.deliveryCharge).toBe(80);
+    expect(draftStore[0].finalJson.price).toBe(2480);
+    expect(draftStore[0].finalJson.totalPayable).toBe(2480);
+    expect(draftStore[0].finalJson.note).toContain('auto-recalculated');
+    expect(draftStore[0].finalJson.note).toContain('Delivery: 80');
+    expect(draftStore[0].finalJson.note).not.toContain('Delivery: 120');
+
+    await service.handleUpdate(msg('Order ID: #SYV-2026-9999', { message_id: 12, reply_to_message: { message_id: 10 } }));
+    expect(draftStore[0].finalJson.orderId).toBe('#SYV-2026-9999');
+  });
+
   it('Edit button supports dynamic AI patch for items/product/qty', async () => {
     const text = 'Name: Tanvir\nPhone: 01712345678\nAddress: Narayanganj\nProduct: Serum\nQty: 1\nPrice: 1000';
     await service.handleUpdate(msg(text));

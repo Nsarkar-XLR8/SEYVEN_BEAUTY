@@ -415,12 +415,34 @@ export class OrderIntakeService {
       if (set.items) delete next.qtyOverride;
       else if (next.qtyOverride && !existing.qtyOverride) delete next.qtyOverride;
     }
-    if (next.price !== undefined && next.subtotal !== undefined && next.deliveryCharge !== undefined) {
+    // money consistency: delivery/subtotal edit recalculates total payable unless operator set price explicitly
+    if (next.subtotal !== undefined && next.deliveryCharge !== undefined) {
       const expected = Number(next.subtotal) + Number(next.deliveryCharge);
-      if (Math.abs(expected - Number(next.price)) > 0.01) {
+      if (!set.price && next.price !== undefined && Math.abs(expected - Number(next.price)) > 0.01) {
+        const beforePrice = next.price;
+        next.price = expected;
+        next.totalPayable = expected;
+        changes.push(`price: ${beforePrice} -> ${expected} (auto-recalculated)`);
+      } else if (set.price && Math.abs(expected - Number(next.price)) > 0.01) {
         const audit = `price override (subtotal+delivery=${expected})`;
         next.note = next.note ? `${next.note} | ${audit}` : audit;
       }
+    }
+    // refresh stale meta note segments when their source field changed
+    const metaByKey: Record<string, string> = {
+      orderId: 'Order ID:', deliveryCharge: 'Delivery:', subtotal: 'Subtotal:', price: 'Total Payable:',
+    };
+    const changedMetaKeys = Array.from(new Set([...Object.keys(set), ...effectiveUnset])).filter((k) => metaByKey[k]);
+    if (changedMetaKeys.length && next.note) {
+      const prefixes = changedMetaKeys.map((k) => metaByKey[k].toLowerCase());
+      next.note = next.note.split('|').map((s) => s.trim())
+        .filter((s) => !prefixes.some((p) => s.toLowerCase().startsWith(p)))
+        .join(' | ') || undefined;
+      const freshMeta: string[] = [];
+      if (changedMetaKeys.includes('orderId') && next.orderId) freshMeta.push(`Order ID: ${next.orderId}`);
+      if (changedMetaKeys.includes('deliveryCharge') && next.deliveryCharge !== undefined) freshMeta.push(`Delivery: ${next.deliveryCharge}`);
+      if (changedMetaKeys.includes('subtotal') && next.subtotal !== undefined) freshMeta.push(`Subtotal: ${next.subtotal}`);
+      if (freshMeta.length) next.note = next.note ? `${next.note} | ${freshMeta.join(' | ')}` : freshMeta.join(' | ');
     }
     if (changes.length) {
       const audit = `edited: ${changes.join(', ')}`.slice(0, 300);

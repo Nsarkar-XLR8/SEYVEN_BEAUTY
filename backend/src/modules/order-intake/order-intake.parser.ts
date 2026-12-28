@@ -160,21 +160,22 @@ function parseItemLine(line: string): OrderLineItem | null {
 
   let price: number | undefined;
   // prefer price after | or at end like "| ?750" / "- 750"
-  const pipePrice = body.match(/\|\s*(?:bdt|tk|taka|\u09F3)?\s*([\d,]+(?:\.\d+)?)\s*$/i);
+  const pipePrice = body.match(/\|\s*[^\d\s-]{0,3}\s*([\d,]+(?:\.\d+)?)\s*$/i) || body.match(/\|\s*([\d,]+(?:\.\d+)?)\s*$/i);
   if (pipePrice) price = normalizePrice(pipePrice[1]);
   if (!price) {
-    const tailMoney = body.match(/(?:bdt|tk|taka|\u09F3)\s*([\d,]+(?:\.\d+)?)\s*$/i);
+    const tailMoney = body.match(/(?:bdt|tk|taka|\u09F3|\$)\s*([\d,]+(?:\.\d+)?)\s*$/i);
     if (tailMoney) price = normalizePrice(tailMoney[1]);
   }
 
   // clean name: remove qty/price fragments
   let name = body
-    .replace(/\|\s*(?:bdt|tk|taka|\u09F3)?\s*[\d,]+(?:\.\d+)?\s*$/i, '')
+    .replace(/\|\s*[^\d\s-]{0,3}\s*[\d,]+(?:\.\d+)?\s*$/i, '')
+    .replace(/\|\s*[\d,]+(?:\.\d+)?\s*$/i, '')
     .replace(/\b(?:qty|quantity|pcs|pieces?|units?)\s*[:x\-]?\s*\d{1,4}\b/ig, '')
     .replace(/\bx\s*\d{1,4}\b/ig, '')
     .replace(/\b\d{1,4}\s*(?:pcs|pieces?|units?)\b/ig, '')
-    .replace(/[\s|,:;\-??]+$/g, '')
-    .replace(/^[\s|,:;\-??]+/g, '')
+    .replace(/[\s|,:;\-\u2012\u2013\u2014\u2015]+$/g, '')
+    .replace(/^[\s|,:;\-\u2012\u2013\u2014\u2015]+/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -401,7 +402,7 @@ export function formatOrderPreview(o: ParsedOrder, statusNote?: string): string 
     lines.push('Items:');
     for (const it of o.items) {
       const q = Number(it.qty) > 0 ? Number(it.qty) : 1;
-      const p = Number(it.price) > 0 ? ` ? ?${it.price}` : '';
+      const p = Number(it.price) > 0 ? ` = ${it.price} BDT` : '';
       lines.push(`- ${it.name} x${q}${p}`);
     }
   }

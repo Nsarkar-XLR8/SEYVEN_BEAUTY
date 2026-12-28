@@ -23,6 +23,11 @@ export interface GeminiOrderExtract {
   raw_text?: string;
 }
 
+export interface GeminiOrderPatch {
+  set?: Record<string, any>;
+  unset?: string[];
+}
+
 export class GeminiExtractError extends Error {
   constructor(
     public readonly code: string,
@@ -76,6 +81,28 @@ Output: {"name":"Tanvir Ahmed","phone":"+8801712345678","address":"House 14, Roa
 Message to extract:
 `;
 
+const PATCH_ORDER_PROMPT = `You are a precise order-edit interpreter for a Bangladeshi ecommerce order draft.
+The user sends a short correction in ANY format: template, Bangla, Banglish, English, free-form, "Price: 2600", "qty 3 korun", "change address to ...", "Blue Serum x2", "remove note", etc. Do NOT rely on any fixed template.
+
+Return ONLY one valid JSON object with these exact keys:
+{"set": {...}, "unset": [...]}
+
+Allowed semantic keys in "set":
+name, phone, address, product, items, qty, price, total_payable, subtotal, delivery_charge, order_id, payment, source, note
+
+Rules (dynamic, meaning-based):
+- Include ONLY fields the user explicitly asked to change. Never repeat unchanged fields.
+- phone: Bangladeshi mobile, canonical +8801XXXXXXXXX. Accept 01..., 8801..., +8801..., spaces/dashes, Bangla digits. Never invent/alter digits.
+- price / total_payable: when the user gives a new collectable amount (Total, Payable, COD, Amount, Price, BDT/TK), set BOTH "price" and "total_payable" to that number. NEVER use subtotal as price.
+- qty: when the user gives a new total quantity ("qty 3", "3 pcs total", "total 3 units"), set "qty" to that total number even if the original has multiple item lines.
+- items: when the user changes a product/item, set "items" to the FULL updated array [{"name": string, "qty": integer >= 1, "price": number | null}] and also set "product" comma-joined (add " x<qty>" when qty > 1). Only set "qty" too if the user explicitly stated a new total quantity.
+- subtotal / delivery_charge: only when explicitly stated as subtotal / delivery or shipping charge.
+- unset: array of field names the user explicitly asked to remove/clear.
+- If no change is requested, return {"set":{},"unset":[]}.
+
+Message to interpret:
+`;
+
 @Injectable()
 export class GeminiOrderExtractorService {
   private readonly logger = new Logger(GeminiOrderExtractorService.name);
@@ -84,7 +111,7 @@ export class GeminiOrderExtractorService {
   private get apiKey() { return this.config.get<string>('ORDER_INTAKE_GEMINI_API_KEY') || ''; }
   private get model() { return this.config.get<string>('ORDER_INTAKE_GEMINI_MODEL') || 'gemini-3.5-flash-lite'; }
 
-  private parseJsonText(text: string): GeminiOrderExtract | null {
+  private parseJsonText(text: string): any | null {
     if (!text) return null;
     const cleaned = text.trim().replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```$/, '');
     try {
@@ -114,7 +141,23 @@ export class GeminiOrderExtractorService {
         ...(/3\./.test(this.model) ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } } : /2\.5/.test(this.model) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
       },
     };
-    return this.callGemini(key, body);
+    return (await this.callGemini(key, body)) as GeminiOrderExtract | null;
+  }
+
+  async extractPatch(text: string): Promise<GeminiOrderPatch | null> {
+    const key = this.apiKey.trim();
+    if (!key || !text?.trim()) return null;
+    const prompt = `${PATCH_ORDER_PROMPT}${text.slice(0, 3000)}`;
+    const body = {
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      generationConfig: {
+        temperature: 0.1,
+        responseMimeType: 'application/json',
+        maxOutputTokens: 1024,
+        ...(/3\./.test(this.model) ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } } : /2\.5/.test(this.model) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+      },
+    };
+    return (await this.callGemini(key, body)) as GeminiOrderPatch | null;
   }
 
   async extractFromImage(args: { base64: string; mimeType: string; caption?: string }): Promise<GeminiOrderExtract | null> {
@@ -128,7 +171,7 @@ export class GeminiOrderExtractorService {
     return this.callGemini(key, body);
   }
 
-  private async callGemini(key: string, body: any): Promise<GeminiOrderExtract | null> {
+  private async callGemini(key: string, body: any): Promise<any | null> {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:generateContent?key=${encodeURIComponent(key)}`;
     let res: Response;
     try {

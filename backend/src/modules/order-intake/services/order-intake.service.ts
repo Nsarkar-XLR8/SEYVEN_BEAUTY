@@ -5,7 +5,8 @@ import { GoogleSheetsService } from './google-sheets.service';
 import { OrderIntakeTelegramService } from './order-intake-telegram.service';
 import { GeminiOrderExtractorService } from './gemini-order-extractor.service';
 import {
-  parseOrderText, formatOrderPreview, ParsedOrder, normalizePhone,
+  parseOrderText, formatOrderPreview, ParsedOrder, OrderLineItem, normalizePhone,
+  normalizePrice, isValidBdPhone, canonicalFieldKey,
   finalizeParsed, sanitizeCell, detectMultipleOrders,
 } from '../order-intake.parser';
 
@@ -14,6 +15,7 @@ const TEMPLATE_HINT = 'Caption/template diye pathan:\nName:\nPhone:\nAddress:\nP
 @Injectable()
 export class OrderIntakeService {
   private readonly logger = new Logger(OrderIntakeService.name);
+  private readonly pendingEdit = new Map<string, { draftId: string; at: number }>();
   constructor(
     private readonly prisma: PrismaService,
     private readonly sheets: GoogleSheetsService,
@@ -23,12 +25,32 @@ export class OrderIntakeService {
 
   private normalizeText(s?: string) { return (s || '').trim(); }
   private maskPhone(p?: string) { const s = (p || '').replace(/\s+/g, ''); return s.length < 6 ? s : s.slice(0, 4) + '****' + s.slice(-2); }
-  private previewKeyboard(draftId: string, disabled = false) {
-    if (disabled) return { inline_keyboard: [] };
-    return { inline_keyboard: [[
-      { text: '✅ Confirm', callback_data: `confirm:${draftId}` },
-      { text: '❌ Cancel', callback_data: `cancel:${draftId}` },
-    ]] };
+  private isEditableStatus(status?: string) {
+    return !status || !['APPENDED', 'CANCELLED', 'CONFIRMED'].includes(status);
+  }
+  private previewKeyboard(draftId: string, disabled = false, status?: string) {
+    if (disabled || !this.isEditableStatus(status)) return { inline_keyboard: [] };
+    return { inline_keyboard: [
+      [
+        { text: '✅ Confirm', callback_data: `confirm:${draftId}` },
+        { text: '✏️ Edit', callback_data: `edit:${draftId}` },
+      ],
+      [
+        { text: '🔄 Retry', callback_data: `retry:${draftId}` },
+        { text: '❌ Cancel', callback_data: `cancel:${draftId}` },
+      ],
+    ] };
+  }
+  private setPendingEdit(chatId: string, draftId: string) {
+    const now = Date.now();
+    for (const [k, v] of this.pendingEdit) if (now - v.at > 10 * 60 * 1000) this.pendingEdit.delete(k);
+    this.pendingEdit.set(chatId, { draftId, at: now });
+  }
+  private getPendingEdit(chatId: string): string | undefined {
+    const p = this.pendingEdit.get(chatId);
+    if (!p) return undefined;
+    if (Date.now() - p.at > 10 * 60 * 1000) { this.pendingEdit.delete(chatId); return undefined; }
+    return p.draftId;
   }
 
   private fieldLineCount(text: string) {
@@ -77,7 +99,7 @@ export class OrderIntakeService {
     const lower = text.toLowerCase();
     const isCommand = lower === 'confirm' || lower === 'cancel' || lower.startsWith('/start') ||
       lower.startsWith('/help') || lower.startsWith('/status') || lower.startsWith('/retry');
-    if (isCommand || message.reply_to_message) {
+    if (isCommand || message.reply_to_message || this.getPendingEdit(String(chatId))) {
       await this.handleTextCommand(message);
       return { ok: true };
     }
@@ -165,11 +187,11 @@ export class OrderIntakeService {
 
     const notes: string[] = [];
     if (aiError) notes.push(`Gemini fallback fail (${aiError}); regex/base parse use kora hoyeche.`);
-    if (merged.missing.length) notes.push('Missing field ache. Reply diye field add korun (example: Phone: 01...) tarpor CONFIRM.');
-    else notes.push('Sob field pawa geche. Confirm korle Google Sheet e add hobe.');
+    if (merged.missing.length) notes.push('Missing field ache. Reply diye field add korun (example: Phone: 01...) ba Edit button chapun, tarpor CONFIRM.');
+    else notes.push('Sob field pawa geche. Confirm korle Google Sheet e add hobe. Change korle Edit button ba reply diye likho (example: Price: 2600).');
 
     const preview = formatOrderPreview(merged, notes.join('\n'));
-    await this.tg.sendMessage(chatId, preview, { reply_to_message_id: message.message_id, reply_markup: this.previewKeyboard(draft.id) });
+    await this.tg.sendMessage(chatId, preview, { reply_to_message_id: message.message_id, reply_markup: this.previewKeyboard(draft.id, false, status) });
     return { ok: true, status };
   }
 
@@ -291,31 +313,152 @@ export class OrderIntakeService {
   private q(v: any) { if (v === undefined || v === null || v === '') return undefined; const n = Number(String(v).replace(/[^\d.]/g, '')); return Number.isFinite(n) && n > 0 ? Math.round(n) : undefined; }
   private p(v: any) { if (v === undefined || v === null || v === '') return undefined; const n = Number(String(v).replace(/[^\d.]/g, '')); return Number.isFinite(n) && n > 0 ? n : undefined; }
 
-  private mergeEdit(existing: any, text: string): string {
-    const ALIASES: Record<string, string> = {
-      'full name': 'name', customer: 'name', recipient: 'name', buyer: 'name',
-      mobile: 'phone', 'mobile number': 'phone', number: 'phone', contact: 'phone', 'contact no': 'phone', mob: 'phone',
-      'delivery address': 'address', 'shipping address': 'address', location: 'address', area: 'address', thana: 'address', district: 'address',
-      item: 'product', items: 'product', 'product name': 'product', sku: 'product',
-      quantity: 'qty', pcs: 'qty',
-      'cod amount': 'price', cod: 'price', total: 'price', amount: 'price', payable: 'price', 'grand total': 'price',
-      'payment method': 'payment', method: 'payment',
-      page: 'source', platform: 'source', channel: 'source',
-      comment: 'note', landmark: 'note', zone: 'note',
+  private parseExplicitEdit(text: string): Record<string, any> {
+    const out: Record<string, any> = {};
+    const editable = ['name', 'phone', 'address', 'product', 'qty', 'price', 'subtotal', 'deliveryCharge', 'orderId', 'payment', 'source', 'note'];
+    for (const raw of text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+      const m = raw.match(/^\s*[\u2022\u00B7\u25CF\u25AA\u25E6*\-.\s\d)]*([A-Za-z][A-Za-z \/#()._-]{1,40})\s*:\s*(.+)$/);
+      if (!m) continue;
+      const field = canonicalFieldKey(m[1]);
+      if (editable.includes(field)) out[field] = m[2].trim();
+    }
+    if (Object.keys(out).length) return out;
+    // free-form deterministic fallback (only when no labeled line exists)
+    const phone = text.match(/(?:\+?88)?01[3-9]\d{8}/);
+    if (phone) out.phone = phone[0];
+    const money = text.match(/(?:total\s*payable|cod|payable|total|amount|price|bdt|tk|taka|\u09F3)\s*[:\-]?\s*(?:bdt|tk|taka|\u09F3)?\s*([\d,]+(?:\.\d+)?)/i)
+      || text.match(/([\d,]+(?:\.\d+)?)\s*(?:bdt|tk|taka|\u09F3|\/-)/i);
+    if (money) out.price = money[1];
+    const qty = text.match(/\b(?:qty|quantity|total)\s*(?:to\s*)?(\d{1,3})\b/i) || text.match(/\b(\d{1,3})\s*(?:pcs|pieces?|units?)\b/i);
+    if (qty) out.qty = qty[1];
+    return out;
+  }
+
+  private normalizePatchSet(set: any): Partial<ParsedOrder> & { items?: OrderLineItem[] } {
+    const out: any = {};
+    for (const [k, v] of Object.entries(set || {})) {
+      if (v === undefined || v === null || String(v).trim() === '') continue;
+      const field = canonicalFieldKey(k);
+      switch (field) {
+        case 'name': out.name = sanitizeCell(String(v), 100); break;
+        case 'phone': { const p = normalizePhone(String(v)); if (isValidBdPhone(p)) out.phone = p; break; }
+        case 'address': out.address = sanitizeCell(String(v), 500); break;
+        case 'product': out.product = sanitizeCell(String(v), 300); break;
+        case 'qty': { const n = this.q(v); if (n) { out.qty = n; out.qtyOverride = true; } break; }
+        case 'price': { const p = this.p(v) ?? normalizePrice(v as any); if (p) { out.price = p; out.totalPayable = p; } break; }
+        case 'subtotal': { const p = this.p(v) ?? normalizePrice(v as any); if (p) out.subtotal = p; break; }
+        case 'deliveryCharge': { const p = this.p(v) ?? normalizePrice(v as any); if (p) out.deliveryCharge = p; break; }
+        case 'orderId': out.orderId = sanitizeCell(String(v), 80); break;
+        case 'payment': out.payment = sanitizeCell(String(v), 60); break;
+        case 'source': out.source = sanitizeCell(String(v), 60); break;
+        case 'note': out.note = sanitizeCell(String(v), 500); break;
+        case 'items': {
+          if (Array.isArray(v)) {
+            const items = v
+              .filter((i: any) => i && String(i.name || '').trim())
+              .map((i: any) => ({
+                name: sanitizeCell(String(i.name), 200),
+                qty: this.q(i.qty ?? i.quantity) ?? 1,
+                price: this.p(i.price ?? i.line_price ?? i.unit_price ?? i.amount),
+              }))
+              .filter((i: OrderLineItem) => i.name.length > 1);
+            if (items.length) out.items = items;
+          }
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
+  private async applySemanticPatch(existing: ParsedOrder, patchText: string) {
+    let rawSet: any = {};
+    let unset: string[] = [];
+    try {
+      if (typeof (this.gemini as any).extractPatch === 'function') {
+        const aiPatch = await (this.gemini as any).extractPatch(patchText);
+        if (aiPatch && typeof aiPatch === 'object') {
+          rawSet = aiPatch.set && typeof aiPatch.set === 'object' ? aiPatch.set : {};
+          unset = Array.isArray(aiPatch.unset) ? aiPatch.unset.map((x: any) => canonicalFieldKey(String(x))) : [];
+        }
+      }
+    } catch { /* deterministic fallback below */ }
+    if (Object.keys(rawSet).length === 0 && unset.length === 0) {
+      rawSet = this.parseExplicitEdit(patchText);
+    }
+
+    const set = this.normalizePatchSet(rawSet);
+    const effectiveUnset = unset.filter((f) => f !== 'rawText' && f !== 'missing' && f !== 'confidence');
+    if (Object.keys(set).length === 0 && effectiveUnset.length === 0) return null;
+
+    const next: ParsedOrder = {
+      ...existing,
+      items: Array.isArray(existing.items) ? existing.items.map((i) => ({ ...i })) : undefined,
     };
-    const canon = (k: string) => ALIASES[k.toLowerCase().trim()] || k.toLowerCase().trim();
-    const lines = (existing.rawText || '').split(/\r?\n/).filter(Boolean);
-    const map = new Map<string, string>();
-    for (const l of lines) {
-      const m = l.match(/^([^:]{2,30}):\s*(.+)$/);
-      if (m) map.set(canon(m[1]), l); else map.set(`__${map.size}`, l);
+    const changes: string[] = [];
+    for (const [k, v] of Object.entries(set)) {
+      const key = k as keyof ParsedOrder;
+      const before = (next as any)[key];
+      const after = (v as any);
+      if (key === 'qtyOverride') { (next as any)[key] = after; continue; }
+      if (JSON.stringify(before) !== JSON.stringify(after)) changes.push(`${k}: ${before ?? '-'} -> ${after}`);
+      (next as any)[key] = after;
     }
-    for (const l of text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
-      const m = l.match(/^([^:]{2,30}):\s*(.+)$/);
-      if (m) map.set(canon(m[1]), `${m[1].trim()}: ${m[2].trim()}`);
-      else map.set(`__${map.size}`, l);
+    for (const field of effectiveUnset) {
+      if ((next as any)[field] !== undefined) changes.push(`${field}: removed`);
+      delete (next as any)[field];
+      if (field === 'qty') delete next.qtyOverride;
     }
-    return Array.from(map.values()).join('\n');
+
+    // qty consistency: explicit qty override wins; otherwise items define total qty
+    if (!set.qty && !effectiveUnset.includes('qty')) {
+      if (set.items) delete next.qtyOverride;
+      else if (next.qtyOverride && !existing.qtyOverride) delete next.qtyOverride;
+    }
+    if (next.price !== undefined && next.subtotal !== undefined && next.deliveryCharge !== undefined) {
+      const expected = Number(next.subtotal) + Number(next.deliveryCharge);
+      if (Math.abs(expected - Number(next.price)) > 0.01) {
+        const audit = `price override (subtotal+delivery=${expected})`;
+        next.note = next.note ? `${next.note} | ${audit}` : audit;
+      }
+    }
+    if (changes.length) {
+      const audit = `edited: ${changes.join(', ')}`.slice(0, 300);
+      next.note = next.note ? `${next.note} | ${audit}` : audit;
+    }
+    const auditText = `${(existing.rawText || '').slice(0, 5000)}\n[edit ${new Date().toISOString()}] ${patchText.slice(0, 1000)}`;
+    next.rawText = auditText;
+    return { next: this.cleanFields(next), changes, set, auditText };
+  }
+
+  private async applyEdit(draft: any, patchText: string, chatId: string, replyToMessageId?: number) {
+    const existing = (draft.finalJson as ParsedOrder) || parseOrderText(draft.rawText || '');
+    const applied = await this.applySemanticPatch(existing, patchText);
+    const final = applied ? applied.next : this.cleanFields(existing);
+    const status = final.missing.length ? 'NEEDS_REVIEW' : 'PARSED';
+    await this.prisma.orderIntakeDraft.update({
+      where: { id: draft.id },
+      data: {
+        rawText: applied?.auditText ?? (draft.rawText || ''),
+        extractedJson: { ...(draft.extractedJson || {}), edited: true, lastPatchText: patchText, lastPatch: applied?.set ?? {} } as any,
+        finalJson: final as any,
+        confidence: new Prisma.Decimal(Number.isFinite(final.confidence) ? final.confidence : 0),
+        status: status as any,
+        errorMessage: final.missing.length ? `Missing: ${final.missing.join(', ')}` : null,
+      },
+    });
+    this.pendingEdit.delete(chatId);
+    const header = applied
+      ? `Draft updated.${applied.changes.length ? `\nChanged: ${applied.changes.join(' | ')}` : ''}`
+      : 'Kono change pawa gailo na. Reply diye likho (example: Price: 2600 / Qty: 3 / Address: ...).';
+    const preview = formatOrderPreview(final, final.missing.length
+      ? 'Missing field ache. Reply diye field add korun ba Edit button chapun, tarpor CONFIRM.'
+      : 'Sob field pawa geche. Confirm korle Google Sheet e add hobe.');
+    await this.tg.sendMessage(chatId, `${header}\n\n${preview}`, {
+      reply_to_message_id: replyToMessageId || Number(draft.messageId),
+      reply_markup: this.previewKeyboard(draft.id, false, status),
+    });
+    return { ok: !!applied, status };
   }
 
   async handleTextCommand(message: any) {
@@ -324,6 +467,7 @@ export class OrderIntakeService {
     const text = this.normalizeText(message.text || '');
     if (!text) return;
     const lower = text.toLowerCase();
+    if (lower === 'confirm' || lower === 'cancel' || lower.startsWith('/')) this.pendingEdit.delete(chatId);
 
     if (lower.startsWith('/status')) {
       const last = await this.prisma.orderIntakeDraft.findFirst({ where: { chatId }, orderBy: { createdAt: 'desc' } }).catch(() => null);
@@ -354,15 +498,25 @@ export class OrderIntakeService {
       return;
     }
 
+    const pendingId = this.getPendingEdit(chatId);
     const replyTo = message.reply_to_message?.message_id;
-    if (replyTo && /^[^\d:=]{2,30}\s*:\s*.+/.test(text)) {
-      let draft: any = null;
-      if (replyTo) draft = await this.prisma.orderIntakeDraft.findUnique({ where: { chatId_messageId: { chatId, messageId: String(replyTo) } } as any }).catch(() => null);
-      if (!draft) draft = await this.prisma.orderIntakeDraft.findFirst({ where: { chatId, status: { in: ['PARSED', 'NEEDS_REVIEW', 'FAILED'] as any } }, orderBy: { createdAt: 'desc' } }).catch(() => null);
-      if (draft && !['APPENDED', 'CANCELLED'].includes(draft.status)) {
-        const merged = this.mergeEdit(draft, text);
-        await this.prisma.orderIntakeDraft.update({ where: { id: draft.id }, data: { rawText: merged, status: 'RECEIVED', errorMessage: null } });
-        await this.processParsedDraft(draft.id, chatId, Number(draft.messageId), merged, true);
+    const isEditContext = !!pendingId || (replyTo !== undefined && !lower.startsWith('/'));
+    if (isEditContext) {
+      let draft: any = pendingId
+        ? await this.prisma.orderIntakeDraft.findUnique({ where: { id: pendingId } } as any).catch(() => null)
+        : null;
+      if (!draft && replyTo) {
+        draft = await this.prisma.orderIntakeDraft.findUnique({ where: { chatId_messageId: { chatId, messageId: String(replyTo) } } as any }).catch(() => null);
+      }
+      if (!draft) {
+        draft = await this.prisma.orderIntakeDraft.findFirst({ where: { chatId, status: { in: ['PARSED', 'NEEDS_REVIEW', 'FAILED'] as any } }, orderBy: { createdAt: 'desc' } }).catch(() => null);
+      }
+      if (draft) {
+        if (this.isEditableStatus(draft.status)) {
+          await this.applyEdit(draft, text, chatId, replyTo ? Number(replyTo) : undefined);
+        } else {
+          await this.tg.sendMessage(chatId, 'Ei order already Sheet-e append hoyeche; Telegram theke edit kora jabe na.');
+        }
         return;
       }
     }
@@ -373,7 +527,7 @@ export class OrderIntakeService {
     }
 
     if (lower.startsWith('/start') || lower.startsWith('/help')) {
-      await this.tg.sendMessage(chatId, 'Order intake bot (text-only). Order text copy kore pathan — template ba free-form, bangla/banglish/english sob chalbe.\n' + TEMPLATE_HINT + '\nThen press Confirm (or reply CONFIRM). Edit: Phone: 01... Commands: /status /retry');
+      await this.tg.sendMessage(chatId, 'Order intake bot (text-only). Order text copy kore pathan — template ba free-form, bangla/banglish/english sob chalbe.\n' + TEMPLATE_HINT + '\nThen press Confirm (or reply CONFIRM). Edit korle preview-e Reply diye likho (Price: 2600 / Qty: 3) ba Edit button chapun. Commands: /status /retry');
     }
   }
 
@@ -404,28 +558,7 @@ export class OrderIntakeService {
     const preview = formatOrderPreview(merged, merged.missing.length
       ? 'Missing field ache. Reply diye field add korun (example: Phone: 01...) tarpor CONFIRM.'
       : 'Sob field pawa geche. Confirm korle Google Sheet e add hobe.');
-    await this.tg.sendMessage(chatId, 'Re-extract complete.\n\n' + preview, { reply_markup: this.previewKeyboard(draft.id) });
-  }
-
-  private async processParsedDraft(draftId: string, chatId: string, replyToMessageId: number, text: string, isEdit = false) {
-    const parsed = this.cleanFields(parseOrderText(text));
-    const status = parsed.missing.length ? 'NEEDS_REVIEW' : 'PARSED';
-    await this.prisma.orderIntakeDraft.update({
-      where: { id: draftId },
-      data: {
-        rawText: text,
-        extractedJson: { captionParsed: parsed, edited: true } as any,
-        finalJson: parsed as any,
-        confidence: new Prisma.Decimal(parsed.confidence),
-        status: status as any,
-        errorMessage: parsed.missing.length ? `Missing: ${parsed.missing.join(', ')}` : null,
-      },
-    });
-    const preview = formatOrderPreview(parsed, parsed.missing.length
-      ? 'Missing field ache. Reply diye field add korun (example: Phone: 01...) tarpor CONFIRM.'
-      : 'Sob field pawa geche. Confirm korle Google Sheet e add hobe.');
-    await this.tg.sendMessage(chatId, (isEdit ? 'Draft updated.\n\n' : '') + preview, { reply_to_message_id: replyToMessageId, reply_markup: this.previewKeyboard(draftId) });
-    return { ok: true, status };
+    await this.tg.sendMessage(chatId, 'Re-extract complete.\n\n' + preview, { reply_markup: this.previewKeyboard(draft.id, false, status) });
   }
 
   async confirmDraft(draftId: string, chatId: string, allowStuck = false) {
@@ -481,7 +614,7 @@ export class OrderIntakeService {
     const data = String(callback.data || '');
     const id = callback.id;
     const [action, draftId] = data.split(':');
-    if (!draftId || !['confirm', 'cancel'].includes(action)) {
+    if (!draftId || !['confirm', 'cancel', 'edit', 'retry'].includes(action)) {
       await this.tg.answerCallbackQuery(id, 'Unknown action');
       return;
     }
@@ -493,9 +626,20 @@ export class OrderIntakeService {
     const msgId = callback.message?.message_id;
     if (msgId) await this.tg.editMessageReplyMarkup(chatId, Number(msgId));
     if (action === 'cancel') {
+      this.pendingEdit.delete(chatId);
       await this.tg.answerCallbackQuery(id, 'Cancelling...');
       await this.cancelDraft(draftId, chatId);
+    } else if (action === 'edit') {
+      this.setPendingEdit(chatId, draftId);
+      await this.tg.answerCallbackQuery(id, 'Edit mode on');
+      await this.tg.sendMessage(chatId,
+        'Edit mode: ki change korbo likho (example: Price: 2600 / Qty: 3 / Qty: 3 pcs / Address: ... / Blue Serum x2). Reply diye-o change korte paro.',
+        { reply_to_message_id: msgId ? Number(msgId) : undefined });
+    } else if (action === 'retry') {
+      await this.tg.answerCallbackQuery(id, 'Re-extracting...');
+      await this.reextractDraft(draft, chatId);
     } else {
+      this.pendingEdit.delete(chatId);
       await this.tg.answerCallbackQuery(id, 'Confirming...');
       await this.confirmDraft(draftId, chatId);
     }

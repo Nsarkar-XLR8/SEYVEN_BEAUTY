@@ -20,6 +20,7 @@ export interface ParsedOrder {
   source?: string;
   note?: string;
   rawText?: string;
+  qtyOverride?: boolean;
   missing: string[];
   confidence: number;
 }
@@ -121,13 +122,26 @@ function stripNoise(raw: string): string {
 
 function stripBullet(line: string): string {
   return line
-    .replace(/^[\s?????*\-??]+/, '')
+    .replace(/^[\s\u2022\u00B7\u25CF\u25AA\u25E6*\u2012-\u2015?]+/, '')
     .replace(/^\d{1,3}[.)\-:]\s+/, '')
     .trim();
 }
 
 function normalizeKey(raw: string): string {
   return clean(raw).toLowerCase().replace(/[._#]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+export function canonicalFieldKey(raw: string): string {
+  const key = normalizeKey(raw);
+  if (['items', 'item', 'product list', 'item list'].includes(key)) return 'items';
+  for (const [field, aliases] of Object.entries(FIELD_ALIASES)) {
+    if (aliases.includes(key)) return field;
+  }
+  if (SUBTOTAL_KEYS.includes(key)) return 'subtotal';
+  if (DELIVERY_CHARGE_KEYS.includes(key)) return 'deliveryCharge';
+  if (COLLECTABLE_PRICE_KEYS.includes(key) || GENERIC_PRICE_KEYS.includes(key)) return 'price';
+  if (QTY_KEYS.includes(key)) return 'qty';
+  return key;
 }
 
 function isLabeledLine(line: string): { key: string; value: string } | null {
@@ -145,7 +159,7 @@ function extractMoney(text: string): number | undefined {
 
 function parseItemLine(line: string): OrderLineItem | null {
   // numbered/bulleted product line: "1. Product Name ? Qty: 1 | ?750" / "1) ... - Qty: 2 | 750"
-  const m = line.match(/^\s*(?:\d{1,3}[.)\-:]|[?????*\-??])\s+(.+)$/);
+  const m = line.match(/^\s*(?:\d{1,3}[.)\-:]|[?\u2022\u00B7\u25CF\u25AA\u25E6*\u2012-\u2015])\s+(.+)$/);
   if (!m) return null;
   let body = clean(m[1]);
   if (!body) return null;
@@ -362,8 +376,8 @@ export function finalizeParsed(out: ParsedOrder) {
   if (out.totalPayable !== undefined) out.totalPayable = normalizePrice(out.totalPayable);
   if (out.source) out.source = normalizeSource(out.source);
   if (out.payment) out.payment = normalizePayment(out.payment);
-  // if we have items, keep qty consistent
-  if (Array.isArray(out.items) && out.items.length > 0) {
+  // if we have items, keep qty consistent unless operator explicitly overrode total qty
+  if (Array.isArray(out.items) && out.items.length > 0 && !out.qtyOverride) {
     const sum = out.items.reduce((s, i) => s + (Number(i.qty) > 0 ? Number(i.qty) : 1), 0);
     if (sum > 0) out.qty = sum;
   }
@@ -416,6 +430,6 @@ export function formatOrderPreview(o: ParsedOrder, statusNote?: string): string 
   lines.push(`Note: ${o.note || '-'}`);
   lines.push(`Missing: ${o.missing.length ? o.missing.join(', ') : 'none'}`);
   if (statusNote) lines.push('', statusNote);
-  lines.push('', 'CONFIRM bole save korun, CANCEL bole bad din. Edit: Phone: 01... / Address: ...');
+  lines.push('', 'CONFIRM bole save korun, CANCEL bole bad din. Edit korle Edit button chapun ba Reply diye likho (Price: 2600 / Qty: 3 / Address: ...).');
   return lines.join('\n');
 }

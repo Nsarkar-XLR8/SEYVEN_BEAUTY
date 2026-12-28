@@ -53,7 +53,7 @@ describe('OrderIntakeService (text-only)', () => {
       answerCallbackQuery: jest.fn(async () => undefined),
       editMessageReplyMarkup: jest.fn(async () => undefined),
     };
-    gemini = { extractFromText: jest.fn(async () => null), extractFromImage: jest.fn() };
+    gemini = { extractFromText: jest.fn(async () => null), extractPatch: jest.fn(async () => null), extractFromImage: jest.fn() };
     service = new OrderIntakeService(prisma, sheets, tg, gemini);
   });
 
@@ -167,12 +167,58 @@ describe('OrderIntakeService (text-only)', () => {
     expect(sheets.appendOrder).toHaveBeenCalledTimes(1);
   });
 
-  it('supports reply-based field edit', async () => {
+  it('supports reply-based field edit with audit trail', async () => {
     const text = 'Name: Rahim\nAddress: Dhanmondi, Dhaka\nProduct: Serum\nPrice: 1450';
     await service.handleUpdate(msg(text));
     await service.handleUpdate(msg('Phone: 01712345678', { reply_to_message: { message_id: 10 } }));
     expect(draftStore[0].status).toBe('PARSED');
     expect(draftStore[0].finalJson.phone).toBe('+8801712345678');
+    expect(draftStore[0].rawText).toContain('[edit ');
+    expect(draftStore[0].finalJson.note).toContain('edited:');
+  });
+
+  it('reply edit overrides Qty and Price on multi-item order before sheet append', async () => {
+    const text = 'Items Ordered:\n1. Moisturizer (125 ml) - Qty: 1 | 750\n2. Blue Serum (50 ml) - Qty: 1 | 1650\nSubtotal: 2,400\nDelivery Charge: 120\nTotal Payable: 2,520\nName: Tanvir Ahmed\nPhone: 01712-345678\nAddress: House 14, Road 6, Chashara, Narayanganj';
+    await service.handleUpdate(msg(text));
+    expect(draftStore[0].finalJson.price).toBe(2520);
+    expect(draftStore[0].finalJson.qty).toBe(2);
+
+    await service.handleUpdate(msg('Qty: 3', { message_id: 11, reply_to_message: { message_id: 10 } }));
+    expect(draftStore[0].finalJson.qty).toBe(3);
+    expect(draftStore[0].finalJson.qtyOverride).toBe(true);
+
+    await service.handleUpdate(msg('Price: 2600', { message_id: 12, reply_to_message: { message_id: 10 } }));
+    expect(draftStore[0].finalJson.price).toBe(2600);
+    expect(draftStore[0].finalJson.totalPayable).toBe(2600);
+    expect(draftStore[0].finalJson.qty).toBe(3);
+
+    await service.confirmDraft(draftStore[0].id, '100');
+    expect(sheets.appendOrder).toHaveBeenCalledTimes(1);
+    const appended = sheets.appendOrder.mock.calls[0][0];
+    expect(appended.qty).toBe(3);
+    expect(appended.price).toBe(2600);
+  });
+
+  it('Edit button supports dynamic AI patch for items/product/qty', async () => {
+    const text = 'Name: Tanvir\nPhone: 01712345678\nAddress: Narayanganj\nProduct: Serum\nQty: 1\nPrice: 1000';
+    await service.handleUpdate(msg(text));
+    const draftId = draftStore[0].id;
+    await service.handleUpdate({ callback_query: { id: 'cb1', data: `edit:${draftId}`, message: { chat: { id: 100 }, message_id: 11 } } });
+    expect(tg.sendMessage.mock.calls[1][1]).toContain('Edit mode');
+
+    gemini.extractPatch.mockResolvedValue({
+      set: {
+        items: [{ name: 'Serum', qty: 2, price: null }, { name: 'Moisturizer', qty: 1, price: null }],
+        product: 'Serum x2, Moisturizer',
+      },
+    });
+    await service.handleUpdate(msg('Serum 2 ta ar Moisturizer 1 ta koro', { message_id: 12 }));
+    expect(gemini.extractPatch).toHaveBeenCalledWith('Serum 2 ta ar Moisturizer 1 ta koro');
+    expect(draftStore[0].finalJson.items).toHaveLength(2);
+    expect(draftStore[0].finalJson.qty).toBe(3);
+    expect(draftStore[0].finalJson.product).toBe('Serum x2, Moisturizer');
+    expect(draftStore[0].finalJson.price).toBe(1000);
+    expect(tg.sendMessage.mock.calls[2][1]).toContain('Draft updated.');
   });
 
   it('/retry re-extracts from saved rawText', async () => {

@@ -15,7 +15,74 @@ export interface SheetRowMeta {
   status: string;
   confidence: number;
   timestamp?: string;
+  editCount?: number;
+  lastEditedAt?: string;
 }
+
+export type SheetField =
+  | 'timestamp' | 'source' | 'messageId' | 'chatId' | 'name' | 'phone' | 'address'
+  | 'product' | 'items' | 'qty' | 'price' | 'subtotal' | 'deliveryCharge'
+  | 'totalPayable' | 'orderId' | 'payment' | 'note' | 'confidence'
+  | 'status' | 'rawText' | 'editCount' | 'lastEditedAt';
+
+export interface SheetColumn {
+  index: number;
+  header: string;
+  field: SheetField;
+  guard: boolean;
+  maxLen: number;
+}
+
+export interface SheetLayout {
+  dynamic: boolean;
+  width: number;
+  columns: SheetColumn[];
+  byField: Partial<Record<SheetField, number>>;
+}
+
+// Semantic header aliases (config-overridable via ORDER_INTAKE_SHEET_COLUMN_MAP JSON).
+// No fixed column order: header name decides where each field goes.
+const HEADER_ALIASES: Record<string, SheetField> = {
+  timestamp: 'timestamp', 'created at': 'timestamp', time: 'timestamp', date: 'timestamp',
+  source: 'source', platform: 'source', page: 'source', channel: 'source',
+  'message id': 'messageId', 'messageid': 'messageId', 'msg id': 'messageId', 'telegram message id': 'messageId',
+  'chat id': 'chatId', 'chatid': 'chatId', 'telegram chat id': 'chatId',
+  name: 'name', 'full name': 'name', customer: 'name', 'customer name': 'name', recipient: 'name', buyer: 'name',
+  phone: 'phone', 'phone number': 'phone', mobile: 'phone', 'mobile number': 'phone', contact: 'phone', 'contact no': 'phone',
+  address: 'address', 'delivery address': 'address', 'shipping address': 'address', location: 'address',
+  product: 'product', 'product name': 'product', items: 'product', 'items ordered': 'product', 'item': 'product', sku: 'product',
+  qty: 'qty', quantity: 'qty', pcs: 'qty', units: 'qty', 'total qty': 'qty',
+  price: 'price', amount: 'price', 'collectable': 'price', 'cod amount': 'price', 'total': 'price', 'total amount': 'price',
+  subtotal: 'subtotal', 'sub total': 'subtotal', 'product total': 'subtotal', 'items total': 'subtotal',
+  'delivery charge': 'deliveryCharge', 'delivery fee': 'deliveryCharge', 'shipping charge': 'deliveryCharge', 'delivery': 'deliveryCharge',
+  'total payable': 'totalPayable', 'payable amount': 'totalPayable', 'grand total': 'totalPayable', 'total cod': 'totalPayable',
+  'order id': 'orderId', 'order no': 'orderId', 'order number': 'orderId', 'order ref': 'orderId', reference: 'orderId',
+  payment: 'payment', 'payment method': 'payment', method: 'payment',
+  note: 'note', notes: 'note', comment: 'note', comments: 'note', remark: 'note',
+  confidence: 'confidence', 'ai confidence': 'confidence',
+  status: 'status', 'order status': 'status',
+  'raw text': 'rawText', rawtext: 'rawText', 'original text': 'rawText', 'message text': 'rawText',
+  'edit count': 'editCount', edits: 'editCount',
+  'last edited at': 'lastEditedAt', 'updated at': 'lastEditedAt',
+};
+
+const LEGACY_COLUMNS: SheetField[] = [
+  'timestamp', 'source', 'messageId', 'chatId', 'name', 'phone', 'address',
+  'product', 'qty', 'price', 'payment', 'note', 'confidence', 'status', 'rawText',
+];
+
+const NUMERIC_FIELDS = new Set<SheetField>(['qty', 'price', 'subtotal', 'deliveryCharge', 'totalPayable', 'confidence', 'editCount']);
+// Identity/metadata cells are never formula-guarded (e.g. chat IDs like -100123 are legit numbers).
+const GUARD_EXEMPT_FIELDS = new Set<SheetField>(['timestamp', 'messageId', 'chatId']);
+const VALID_FIELDS = new Set<SheetField>([
+  'timestamp', 'source', 'messageId', 'chatId', 'name', 'phone', 'address', 'product', 'items',
+  'qty', 'price', 'subtotal', 'deliveryCharge', 'totalPayable', 'orderId', 'payment',
+  'note', 'confidence', 'status', 'rawText', 'editCount', 'lastEditedAt',
+]);
+const FIELD_MAX_LEN: Partial<Record<SheetField, number>> = {
+  source: 60, messageId: 50, chatId: 50, name: 100, phone: 30, address: 500,
+  product: 300, items: 300, payment: 60, note: 500, status: 30, rawText: 1000, orderId: 80,
+};
 
 @Injectable()
 export class GoogleSheetsService {
@@ -70,6 +137,79 @@ export class GoogleSheetsService {
     return (guard && /^[=+\-@]/.test(s) ? `'${s}` : s).slice(0, maxLen);
   }
 
+  private columnLetter(index: number): string {
+    let n = index + 1;
+    let out = '';
+    while (n > 0) {
+      const rem = (n - 1) % 26;
+      out = String.fromCharCode(65 + rem) + out;
+      n = Math.floor((n - 1) / 26);
+    }
+    return out;
+  }
+
+  private normalizeHeader(raw: string): string {
+    return String(raw || '').toLowerCase().replace(/[._#/()-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  private extraHeaderAliases(): Record<string, SheetField> {
+    try {
+      const raw = this.config.get<string>('ORDER_INTAKE_SHEET_COLUMN_MAP') || '';
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return {};
+      const out: Record<string, SheetField> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        const key = this.normalizeHeader(k);
+        if (key && typeof v === 'string' && VALID_FIELDS.has(v as SheetField)) out[key] = v as SheetField;
+      }
+      return out;
+    } catch { return {}; }
+  }
+
+  private mapHeader(raw: string): SheetField | undefined {
+    const key = this.normalizeHeader(raw);
+    const custom = this.extraHeaderAliases();
+    return custom[key] || HEADER_ALIASES[key];
+  }
+
+  private makeLegacyLayout(): SheetLayout {
+    const columns: SheetColumn[] = LEGACY_COLUMNS.map((field, index) => ({
+      index,
+      header: field,
+      field,
+      guard: !NUMERIC_FIELDS.has(field) && !GUARD_EXEMPT_FIELDS.has(field),
+      maxLen: FIELD_MAX_LEN[field] ?? 500,
+    }));
+    return { dynamic: false, width: columns.length, columns, byField: Object.fromEntries(columns.map((c) => [c.field, c.index])) };
+  }
+
+  private detectLayout(rows: string[][]): SheetLayout {
+    const header = rows[0] || [];
+    const columns: SheetColumn[] = [];
+    const byField: Partial<Record<SheetField, number>> = {};
+    header.forEach((raw, index) => {
+      const field = this.mapHeader(raw);
+      if (!field || byField[field] !== undefined) return;
+      byField[field] = index;
+      columns.push({
+        index,
+        header: String(raw || ''),
+        field,
+        guard: !NUMERIC_FIELDS.has(field) && !GUARD_EXEMPT_FIELDS.has(field),
+        maxLen: FIELD_MAX_LEN[field] ?? 500,
+      });
+    });
+    const core = ['name', 'phone', 'address', 'product', 'note', 'status', 'qty', 'price', 'timestamp', 'messageId']
+      .filter((f) => byField[f as SheetField] !== undefined).length;
+    const hasIdentity = ['name', 'phone', 'address', 'note'].some((f) => byField[f as SheetField] !== undefined);
+    if (columns.length >= 5 && core >= 4 && hasIdentity) {
+      const width = Math.max(rows.reduce((max, r) => Math.max(max, r.length), 0), header.length, LEGACY_COLUMNS.length);
+      return { dynamic: true, width, columns, byField };
+    }
+    return this.makeLegacyLayout();
+  }
+
   private buildOrderNote(order: ParsedOrder): string {
     // Complete, format-independent note for sheet traceability.
     const noteParts: string[] = [];
@@ -94,24 +234,46 @@ export class GoogleSheetsService {
     return this.cell(noteParts.join(' | '), true, 500);
   }
 
-  private buildOrderRow(order: ParsedOrder, meta: SheetRowMeta): any[] {
-    return [
-      meta.timestamp || new Date().toISOString(),
-      this.cell(order.source || 'Telegram', true, 60),
-      this.cell(meta.messageId, false, 50),
-      this.cell(meta.chatId, false, 50),
-      this.cell(order.name, true, 100),
-      this.cell(order.phone, true, 30), // keep +880... as text
-      this.cell(order.address, true, 500),
-      this.cell(order.product, true, 300),
-      order.qty ?? 1,
-      order.price ?? '',
-      this.cell(order.payment, true, 60),
-      this.buildOrderNote(order),
-      meta.confidence,
-      this.cell(meta.status, true, 30),
-      this.cell(order.rawText, true, 1000),
-    ];
+  private orderValues(order: ParsedOrder, meta: SheetRowMeta): Partial<Record<SheetField, any>> {
+    const anyOrder = order as any;
+    return {
+      timestamp: meta.timestamp || new Date().toISOString(),
+      source: order.source || 'Telegram',
+      messageId: meta.messageId,
+      chatId: meta.chatId,
+      name: order.name,
+      phone: order.phone,
+      address: order.address,
+      product: order.product,
+      items: order.product,
+      qty: order.qty ?? 1,
+      price: order.price ?? '',
+      subtotal: anyOrder.subtotal,
+      deliveryCharge: anyOrder.deliveryCharge,
+      totalPayable: anyOrder.totalPayable ?? order.price,
+      orderId: anyOrder.orderId,
+      payment: order.payment,
+      note: this.buildOrderNote(order),
+      confidence: meta.confidence,
+      status: meta.status,
+      rawText: order.rawText,
+      editCount: meta.editCount,
+      lastEditedAt: meta.lastEditedAt,
+    };
+  }
+
+  private buildOrderRow(order: ParsedOrder, meta: SheetRowMeta, layout: SheetLayout = this.makeLegacyLayout()): any[] {
+    const values = this.orderValues(order, meta);
+    const row: any[] = new Array(layout.width).fill('');
+    for (const col of layout.columns) {
+      const value = values[col.field];
+      if (NUMERIC_FIELDS.has(col.field)) {
+        row[col.index] = value === undefined || value === null ? '' : value;
+      } else {
+        row[col.index] = this.cell(value, col.guard, col.maxLen);
+      }
+    }
+    return row;
   }
 
   private extractOrderId(note?: string): string | undefined {
@@ -120,12 +282,54 @@ export class GoogleSheetsService {
   }
 
   private parseRange(range: string): { tab: string; row: number } | null {
-    const m = String(range || '').match(/^(?:([^!]+)!)?[A-Z]+(\d+):[A-Z]+(\d+)$/i);
+    const m = String(range || '').match(/^(?:([^!]+)!)?[A-Z]+(\d+)(?::[A-Z]+(\d+))?$/i);
     if (!m) return null;
     const start = Number(m[2]);
-    const end = Number(m[3]);
+    const end = m[3] ? Number(m[3]) : start;
     if (!start || start !== end) return null;
     return { tab: m[1] || this.tab, row: start };
+  }
+
+  private rowRef(parsed: { tab: string; row: number }, layout: SheetLayout): string {
+    return `${parsed.tab}!A${parsed.row}:${this.columnLetter(layout.width - 1)}${parsed.row}`;
+  }
+
+  private async readSheet(sheetId: string, headers: Record<string, string>): Promise<string[][]> {
+    const range = encodeURIComponent(`${this.tab}!A:AZ`);
+    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}`, {
+      headers,
+      signal: AbortSignal.timeout(15000),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(`Sheets read failed: ${data?.error?.message || res.status}`);
+    return (data?.values || []) as string[][];
+  }
+
+  private async readRow(sheetId: string, headers: Record<string, string>, parsed: { tab: string; row: number }, endCol: string): Promise<string[]> {
+    const range = encodeURIComponent(`${parsed.tab}!A${parsed.row}:${endCol}${parsed.row}`);
+    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}`, {
+      headers,
+      signal: AbortSignal.timeout(15000),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(`Sheets read failed: ${data?.error?.message || res.status}`);
+    return (data?.values?.[0] || []) as string[];
+  }
+
+  private async writeRow(sheetId: string, headers: Record<string, string>, parsed: { tab: string; row: number }, row: any[], endCol: string): Promise<string> {
+    const range = encodeURIComponent(`${parsed.tab}!A${parsed.row}:${endCol}${parsed.row}`);
+    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}?valueInputOption=USER_ENTERED`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ values: [row] }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      this.logger.warn(`Sheets update failed: ${res.status} ${JSON.stringify(data)}`);
+      throw new Error(`Sheets update failed: ${data?.error?.message || res.status}`);
+    }
+    return `${parsed.tab}!A${parsed.row}:${endCol}${parsed.row}`;
   }
 
   async appendOrder(order: ParsedOrder, meta: SheetRowMeta): Promise<string | DuplicateAppendResult> {
@@ -134,31 +338,40 @@ export class GoogleSheetsService {
     const token = await this.getAccessToken();
     const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
 
-    const readRange = encodeURIComponent(`${this.tab}!A:O`);
-    const existingRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${readRange}`, {
-      headers,
-      signal: AbortSignal.timeout(15000),
-    });
-    const rows: string[][] = existingRes.ok ? ((await existingRes.json().catch(() => ({}))) as any).values || [] : [];
-    const rowIndex = rows.findIndex((r) => String(r[2] ?? '').trim() === String(meta.messageId) && String(r[3] ?? '').trim() === String(meta.chatId));
-    if (rowIndex >= 0) return `${this.tab}!A${rowIndex + 1}:O${rowIndex + 1}`;
+    const rows = await this.readSheet(sheetId, headers);
+    const layout = this.detectLayout(rows);
+    const msgIdx = layout.byField.messageId ?? 2;
+    const chatIdx = layout.byField.chatId ?? 3;
+    const statusIdx = layout.byField.status ?? 13;
+    const noteIdx = layout.byField.note ?? 11;
+    const orderIdIdx = layout.byField.orderId;
+    const endCol = this.columnLetter(layout.width - 1);
+
+    const rowIndex = rows.findIndex((r) =>
+      String(r[msgIdx] ?? '').trim() === String(meta.messageId) &&
+      String(r[chatIdx] ?? '').trim() === String(meta.chatId));
+    if (rowIndex >= 0) return `${this.tab}!A${rowIndex + 1}:${endCol}${rowIndex + 1}`;
 
     const orderId = (order as any).orderId ? String((order as any).orderId).trim() : '';
     if (orderId) {
       const dupIndex = rows.findIndex((r) => {
-        const status = String(r[13] ?? '').trim().toUpperCase();
+        const status = String(r[statusIdx] ?? '').trim().toUpperCase();
         if (status === 'VOID' || status === 'CANCELLED') return false;
-        return this.extractOrderId(r[11])?.toLowerCase() === orderId.toLowerCase();
+        const sheetOrderId = orderIdIdx !== undefined
+          ? String(r[orderIdIdx] ?? '').trim().replace(/^'/, '')
+          : undefined;
+        if (sheetOrderId && sheetOrderId.toLowerCase() === orderId.toLowerCase()) return true;
+        return this.extractOrderId(r[noteIdx])?.toLowerCase() === orderId.toLowerCase();
       });
       if (dupIndex >= 0) {
-        const ref = `${this.tab}!A${dupIndex + 1}:O${dupIndex + 1}`;
+        const ref = `${this.tab}!A${dupIndex + 1}:${endCol}${dupIndex + 1}`;
         return { duplicate: true, ref, reason: `Already appended for ${orderId} (${ref}). Notun row add kori ni.` };
       }
     }
 
-    const range = encodeURIComponent(`${this.tab}!A:O`);
+    const range = encodeURIComponent(`${this.tab}!A:${endCol}`);
     const url = `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
-    const row = this.buildOrderRow(order, meta);
+    const row = this.buildOrderRow(order, meta, layout);
     const res = await fetch(url, {
       method: 'POST',
       headers,
@@ -173,34 +386,7 @@ export class GoogleSheetsService {
     return data?.updates?.updatedRange || true;
   }
 
-  private async readRow(sheetId: string, headers: Record<string, string>, parsed: { tab: string; row: number }): Promise<string[]> {
-    const range = encodeURIComponent(`${parsed.tab}!A${parsed.row}:O${parsed.row}`);
-    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}`, {
-      headers,
-      signal: AbortSignal.timeout(15000),
-    });
-    const data: any = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(`Sheets read failed: ${data?.error?.message || res.status}`);
-    return (data?.values?.[0] || []) as string[];
-  }
-
-  private async writeRow(sheetId: string, headers: Record<string, string>, parsed: { tab: string; row: number }, row: any[]): Promise<string> {
-    const range = encodeURIComponent(`${parsed.tab}!A${parsed.row}:O${parsed.row}`);
-    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}?valueInputOption=USER_ENTERED`, {
-      method: 'PUT',
-      headers,
-      body: JSON.stringify({ values: [row] }),
-      signal: AbortSignal.timeout(15000),
-    });
-    const data: any = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      this.logger.warn(`Sheets update failed: ${res.status} ${JSON.stringify(data)}`);
-      throw new Error(`Sheets update failed: ${data?.error?.message || res.status}`);
-    }
-    return `${parsed.tab}!A${parsed.row}:O${parsed.row}`;
-  }
-
-  async updateRow(range: string, order: ParsedOrder, meta: { status?: string; confidence?: number } = {}): Promise<string> {
+  async updateRow(range: string, order: ParsedOrder, meta: { status?: string; confidence?: number; editCount?: number; lastEditedAt?: string } = {}): Promise<string> {
     const sheetId = this.sheetId;
     if (!sheetId) throw new Error('ORDER_INTAKE_GOOGLE_SHEET_ID missing');
     const parsed = this.parseRange(range);
@@ -208,21 +394,32 @@ export class GoogleSheetsService {
     const token = await this.getAccessToken();
     const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
 
-    const existing = await this.readRow(sheetId, headers, parsed);
+    const rows = await this.readSheet(sheetId, headers);
+    const layout = this.detectLayout(rows);
+    const existing = rows[parsed.row - 1] || [];
+    const endCol = this.columnLetter(layout.width - 1);
+    const get = (field: SheetField, fallback = 0) => {
+      const idx = layout.byField[field] ?? fallback;
+      return String(existing[idx] ?? '');
+    };
     const row = this.buildOrderRow(order, {
-      messageId: String(existing[2] ?? ''),
-      chatId: String(existing[3] ?? ''),
-      timestamp: String(existing[0] || '') || undefined,
-      status: meta.status || String(existing[13] || 'CONFIRMED'),
-      confidence: meta.confidence ?? Number(existing[12]) ?? 0,
-    });
-    const ref = await this.writeRow(sheetId, headers, parsed, row);
+      messageId: get('messageId', 2),
+      chatId: get('chatId', 3),
+      timestamp: get('timestamp', 0) || undefined,
+      status: meta.status || get('status', 13) || 'CONFIRMED',
+      confidence: meta.confidence ?? Number(get('confidence', 12)) ?? 0,
+      editCount: meta.editCount,
+      lastEditedAt: meta.lastEditedAt,
+    }, layout);
+    const ref = await this.writeRow(sheetId, headers, parsed, row, endCol);
 
-    // read-back verify critical business cells
-    const fresh = await this.readRow(sheetId, headers, parsed);
-    for (const idx of [4, 5, 6, 7, 8, 9, 10, 11, 13]) {
+    // read-back verify critical business cells using the same header-driven layout
+    const fresh = await this.readRow(sheetId, headers, parsed, endCol);
+    for (const field of ['name', 'phone', 'address', 'product', 'qty', 'price', 'payment', 'note', 'status'] as SheetField[]) {
+      const idx = layout.byField[field];
+      if (idx === undefined) continue;
       if (String(fresh[idx] ?? '').trim() !== String(row[idx] ?? '').trim()) {
-        throw new Error(`Sheet row verification failed at column ${idx} (${ref})`);
+        throw new Error(`Sheet row verification failed at column ${this.columnLetter(idx)} (${ref})`);
       }
     }
     return ref;
@@ -236,12 +433,17 @@ export class GoogleSheetsService {
     const token = await this.getAccessToken();
     const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
 
-    const existing = await this.readRow(sheetId, headers, parsed);
-    const note = this.cell(`${String(existing[11] || '').replace(/^'/, '')} | VOID: ${reason}`, true, 500);
+    const rows = await this.readSheet(sheetId, headers);
+    const layout = this.detectLayout(rows);
+    const existing = rows[parsed.row - 1] || [];
+    const noteIdx = layout.byField.note ?? 11;
+    const statusIdx = layout.byField.status ?? 13;
+    const endCol = this.columnLetter(layout.width - 1);
+    const note = this.cell(`${String(existing[noteIdx] || '').replace(/^'/, '')} | VOID: ${reason}`, true, 500);
     const row = [...existing];
-    while (row.length < 15) row.push('');
-    row[11] = note;
-    row[13] = 'VOID';
-    return this.writeRow(sheetId, headers, parsed, row);
+    while (row.length < layout.width) row.push('');
+    row[noteIdx] = note;
+    row[statusIdx] = 'VOID';
+    return this.writeRow(sheetId, headers, parsed, row, endCol);
   }
 }

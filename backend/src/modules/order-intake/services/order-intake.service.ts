@@ -10,7 +10,30 @@ import {
   finalizeParsed, sanitizeCell, detectMultipleOrders,
 } from '../order-intake.parser';
 
-const TEMPLATE_HINT = 'Caption/template diye pathan:\nName:\nPhone:\nAddress:\nProduct:\nQty:\nPrice:\nSource: Meta';
+const DYNAMIC_INTAKE_HINT = 'Order text copy kore pathan — jekono format (template ba free-form), Bangla/Banglish/English sob chalbe.\nSemantic fields: Name, Phone, Address, Product, Qty, Subtotal, Delivery, Total Payable, Order ID.';
+
+type ActionName = 'confirm' | 'edit' | 'cancel' | 'retry' | 'void' | 'status' | 'help' | 'start';
+
+interface ActionRule {
+  statuses: string[];
+  label?: (status?: string) => string;
+  hint: string;
+  commands: string[];
+}
+
+// Single declarative registry: buttons, commands, help and stale-callback guards all come from here.
+const ACTION_RULES: Record<ActionName, ActionRule> = {
+  confirm: { statuses: ['PARSED', 'NEEDS_REVIEW', 'FAILED'], label: () => '✅ Confirm', hint: 'Confirm korle Google Sheet e add hobe', commands: ['confirm', '/confirm'] },
+  edit: { statuses: ['PARSED', 'NEEDS_REVIEW', 'FAILED', 'APPENDED'], label: (s) => s === 'APPENDED' ? '✏️ Edit Sheet' : '✏️ Edit', hint: 'Reply diye field change korun (Price: 2600 / Qty: 3 / Delivery: 80)', commands: ['edit', '/edit'] },
+  cancel: { statuses: ['PARSED', 'NEEDS_REVIEW', 'FAILED'], label: () => '❌ Cancel', hint: 'Draft bad din, Sheet-e jabe na', commands: ['cancel', '/cancel'] },
+  retry: { statuses: ['FAILED', 'NEEDS_REVIEW', 'PARSED', 'CONFIRMED'], label: () => '🔄 Retry', hint: 'AI diye order abar porun', commands: ['/retry', 'retry'] },
+  void: { statuses: ['APPENDED'], label: () => '⛔ Void', hint: 'Sheet row-ta VOID mark korun', commands: ['void', '/void'] },
+  status: { statuses: ['*'], hint: 'Last draft status ar Sheet row dekhen', commands: ['/status', 'status'] },
+  help: { statuses: ['*'], hint: 'Ei bot-er sob action dekhen', commands: ['/help', 'help'] },
+  start: { statuses: ['*'], hint: 'Ei bot-er sob action dekhen', commands: ['/start', 'start'] },
+};
+
+const BUTTON_ORDER: ActionName[] = ['confirm', 'edit', 'retry', 'cancel', 'void'];
 
 @Injectable()
 export class OrderIntakeService {
@@ -25,27 +48,31 @@ export class OrderIntakeService {
 
   private normalizeText(s?: string) { return (s || '').trim(); }
   private maskPhone(p?: string) { const s = (p || '').replace(/\s+/g, ''); return s.length < 6 ? s : s.slice(0, 4) + '****' + s.slice(-2); }
+  private allowedActions(status?: string): ActionName[] {
+    return BUTTON_ORDER.filter((a) => ACTION_RULES[a].statuses.includes('*') || (status ? ACTION_RULES[a].statuses.includes(status) : a !== 'void'));
+  }
+  private resolveCommand(text: string): ActionName | undefined {
+    const lower = text.toLowerCase().trim();
+    return (Object.keys(ACTION_RULES) as ActionName[]).find((a) => ACTION_RULES[a].commands.includes(lower));
+  }
   private isEditableStatus(status?: string) {
-    return !status || !['CANCELLED', 'CONFIRMED'].includes(status);
+    return !status || ACTION_RULES.edit.statuses.includes(status);
   }
   private previewKeyboard(draftId: string, disabled = false, status?: string) {
-    if (disabled || !this.isEditableStatus(status)) return { inline_keyboard: [] };
-    if (status === 'APPENDED') {
-      return { inline_keyboard: [[
-        { text: '✏️ Edit Sheet', callback_data: `edit:${draftId}` },
-        { text: '⛔ Void', callback_data: `void:${draftId}` },
-      ]] };
-    }
-    return { inline_keyboard: [
-      [
-        { text: '✅ Confirm', callback_data: `confirm:${draftId}` },
-        { text: '✏️ Edit', callback_data: `edit:${draftId}` },
-      ],
-      [
-        { text: '🔄 Retry', callback_data: `retry:${draftId}` },
-        { text: '❌ Cancel', callback_data: `cancel:${draftId}` },
-      ],
-    ] };
+    if (disabled || (status && ['CANCELLED', 'CONFIRMED'].includes(status))) return { inline_keyboard: [] };
+    const actions: ActionName[] = status === 'APPENDED' ? ['edit', 'void'] : this.allowedActions(status);
+    const buttons = actions
+      .filter((a) => ACTION_RULES[a].label)
+      .map((a) => ({ text: ACTION_RULES[a].label!(status), callback_data: `${a}:${draftId}` }));
+    const inline_keyboard: typeof buttons[] = [];
+    for (let i = 0; i < buttons.length; i += 2) inline_keyboard.push(buttons.slice(i, i + 2));
+    return { inline_keyboard };
+  }
+  private helpText(status?: string) {
+    const lines = this.allowedActions(status).map((a) => `- ${ACTION_RULES[a].label ? ACTION_RULES[a].label!(status) + ': ' : ''}${ACTION_RULES[a].hint}`);
+    const commands = (Object.keys(ACTION_RULES) as ActionName[])
+      .flatMap((a) => ACTION_RULES[a].commands.filter((c) => c.startsWith('/')));
+    return `Order intake bot (text-only).\n${DYNAMIC_INTAKE_HINT}\nEdit korle preview-e Reply diye likho (Price: 2600 / Qty: 3 / Delivery: 80) ba Edit button chapun.\n\nAvailable actions${status ? ` (draft: ${status})` : ''}:\n${lines.join('\n')}\nCommands: ${commands.join(' ')}`;
   }
   private setPendingEdit(chatId: string, draftId: string) {
     const now = Date.now();
@@ -96,15 +123,13 @@ export class OrderIntakeService {
     const hasMedia = (Array.isArray(message.photo) && message.photo.length > 0) || !!message.document?.mime_type?.startsWith('image/');
     if (hasMedia && !text) {
       await this.tg.sendMessage(chatId,
-        'Text-only mode: screenshot pathano hoy na.\nScreenshot-er text copy kore ei bot-e pathan.\n' + TEMPLATE_HINT,
+        'Text-only mode: screenshot pathano hoy na.\nScreenshot-er text copy kore ei bot-e pathan.\n' + DYNAMIC_INTAKE_HINT,
         { reply_to_message_id: message.message_id });
       return { ok: true, ignored: 'text_only_media' };
     }
     if (!text) return { ok: true, ignored: 'empty' };
 
-    const lower = text.toLowerCase();
-    const isCommand = lower === 'confirm' || lower === 'cancel' || lower.startsWith('/start') ||
-      lower.startsWith('/help') || lower.startsWith('/status') || lower.startsWith('/retry');
+    const isCommand = !!this.resolveCommand(text) || /^\/(status|retry|help|start)\b/i.test(text);
     if (isCommand || message.reply_to_message || this.getPendingEdit(String(chatId))) {
       await this.handleTextCommand(message);
       return { ok: true };
@@ -503,13 +528,15 @@ export class OrderIntakeService {
       });
       return { ok: false };
     }
+    const history = Array.isArray((draft.extractedJson as any)?.sheetEditHistory)
+      ? (draft.extractedJson as any).sheetEditHistory : [];
     try {
       const ref = await this.sheets.updateRow(range, applied.next, {
         status: 'CONFIRMED',
         confidence: Number(draft.confidence || applied.next.confidence || 0),
+        editCount: history.length + 1,
+        lastEditedAt: new Date().toISOString(),
       });
-      const history = Array.isArray((draft.extractedJson as any)?.sheetEditHistory)
-        ? (draft.extractedJson as any).sheetEditHistory : [];
       await this.prisma.orderIntakeDraft.update({
         where: { id: draft.id },
         data: {
@@ -571,18 +598,20 @@ export class OrderIntakeService {
     const text = this.normalizeText(message.text || '');
     if (!text) return;
     const lower = text.toLowerCase();
-    if (lower === 'confirm' || lower === 'cancel' || lower === 'void' || lower.startsWith('/')) this.pendingEdit.delete(chatId);
+    const command = this.resolveCommand(text);
+    if (command || lower.startsWith('/')) this.pendingEdit.delete(chatId);
 
     if (lower.startsWith('/status')) {
       const last = await this.prisma.orderIntakeDraft.findFirst({ where: { chatId }, orderBy: { createdAt: 'desc' } }).catch(() => null);
       if (!last) { await this.tg.sendMessage(chatId, 'No draft found.'); return; }
       const row = last.sheetRowHash ? `\nSheet Row: ${last.sheetRowHash}` : '';
-      await this.tg.sendMessage(chatId, `Last draft\nID: ${last.id}\nStatus: ${last.status}${row}\nMissing: ${((last.finalJson as any)?.missing || []).join(', ') || 'none'}\nError: ${last.errorMessage || '-'}`);
+      const actions = this.allowedActions(last.status).map((a) => ACTION_RULES[a].label ? ACTION_RULES[a].label!(last.status) : a).join(' ');
+      await this.tg.sendMessage(chatId, `Last draft\nID: ${last.id}\nStatus: ${last.status}${row}\nMissing: ${((last.finalJson as any)?.missing || []).join(', ') || 'none'}\nActions: ${actions || 'none'}\nError: ${last.errorMessage || '-'}`);
       return;
     }
 
     if (lower.startsWith('/retry')) {
-      const last = await this.prisma.orderIntakeDraft.findFirst({ where: { chatId, status: { in: ['FAILED', 'NEEDS_REVIEW', 'PARSED', 'CONFIRMED'] as any } }, orderBy: { createdAt: 'desc' } }).catch(() => null);
+      const last = await this.prisma.orderIntakeDraft.findFirst({ where: { chatId, status: { in: ACTION_RULES.retry.statuses as any } }, orderBy: { createdAt: 'desc' } }).catch(() => null);
       if (!last) { await this.tg.sendMessage(chatId, 'Retry korar moto draft nai.'); return; }
       if (last.status === 'FAILED') { await this.confirmDraft(last.id, chatId); return; }
       if (last.status === 'CONFIRMED') { await this.confirmDraft(last.id, chatId, true); return; }
@@ -590,7 +619,7 @@ export class OrderIntakeService {
       return;
     }
 
-    if (lower === 'confirm' || lower === 'cancel') {
+    if (command === 'confirm' || command === 'cancel') {
       let draft: any = null;
       const replyTo = message.reply_to_message?.message_id;
       if (replyTo) draft = await this.prisma.orderIntakeDraft.findUnique({ where: { chatId_messageId: { chatId, messageId: String(replyTo) } } as any }).catch(() => null);
@@ -603,7 +632,7 @@ export class OrderIntakeService {
       return;
     }
 
-    if (lower === 'void') {
+    if (command === 'void') {
       const last = await this.prisma.orderIntakeDraft.findFirst({ where: { chatId, status: 'APPENDED' as any }, orderBy: { createdAt: 'desc' } }).catch(() => null);
       if (!last) { await this.tg.sendMessage(chatId, 'Void korar moto appended order nai.'); return; }
       await this.voidDraft(last, chatId);
@@ -640,8 +669,9 @@ export class OrderIntakeService {
       return;
     }
 
-    if (lower.startsWith('/start') || lower.startsWith('/help')) {
-      await this.tg.sendMessage(chatId, 'Order intake bot (text-only). Order text copy kore pathan — template ba free-form, bangla/banglish/english sob chalbe.\n' + TEMPLATE_HINT + '\nThen press Confirm (or reply CONFIRM). Edit korle preview-e Reply diye likho (Price: 2600 / Qty: 3) ba Edit button chapun. Commands: /status /retry');
+    if (command === 'help' || command === 'start' || lower.startsWith('/help') || lower.startsWith('/start')) {
+      const last = await this.prisma.orderIntakeDraft.findFirst({ where: { chatId }, orderBy: { createdAt: 'desc' } }).catch(() => null);
+      await this.tg.sendMessage(chatId, this.helpText(last?.status));
     }
   }
 
@@ -733,13 +763,17 @@ export class OrderIntakeService {
     const data = String(callback.data || '');
     const id = callback.id;
     const [action, draftId] = data.split(':');
-    if (!draftId || !['confirm', 'cancel', 'edit', 'retry', 'void'].includes(action)) {
+    if (!draftId || !(action in ACTION_RULES) || !ACTION_RULES[action as ActionName].label) {
       await this.tg.answerCallbackQuery(id, 'Unknown action');
       return;
     }
     const draft = await this.prisma.orderIntakeDraft.findUnique({ where: { id: draftId } }).catch(() => null);
     if (!draft || String(draft.chatId) !== String(chatId)) {
       await this.tg.answerCallbackQuery(id, 'Draft not found');
+      return;
+    }
+    if (!this.allowedActions(draft.status).includes(action as ActionName)) {
+      await this.tg.answerCallbackQuery(id, 'Action not available for this status');
       return;
     }
     const msgId = callback.message?.message_id;

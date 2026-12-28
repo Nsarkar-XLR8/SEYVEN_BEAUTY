@@ -186,7 +186,7 @@ describe('OrderIntakeService (text-only)', () => {
 });
 
 describe('GoogleSheetsService cell sanitization', () => {
-  it('guards formula injection and keeps phone/chatId untouched', async () => {
+  it('guards formula injection and preserves +phone as sheet text', async () => {
     const config = makeConfig({
       ORDER_INTAKE_GOOGLE_SHEET_ID: 'sheet1',
       ORDER_INTAKE_GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({ client_email: 'a@b.com', private_key: 'key' }),
@@ -206,6 +206,10 @@ describe('GoogleSheetsService cell sanitization', () => {
       price: 1450,
       source: 'Meta',
       note: '@SUM(1)',
+      orderId: '#SYV-2026-1042',
+      deliveryCharge: 120,
+      subtotal: 2400,
+      totalPayable: 2520,
       rawText: 'raw',
       missing: [],
       confidence: 1,
@@ -214,10 +218,14 @@ describe('GoogleSheetsService cell sanitization', () => {
     const body = JSON.parse(String((postCall?.[1] as any)?.body));
     const row = body.values[0];
     expect(row[4]).toBe("'=CMD|\"/c calc\"!A0");
-    expect(row[5]).toBe('+8801712345678');
+    expect(row[5]).toBe("'+8801712345678");
     expect(row[6]).toBe('Line1, Line2');
     expect(row[3]).toBe('-100123');
-    expect(row[11]).toBe("'@SUM(1)");
+    expect(row[11]).toContain("'@SUM(1)");
+    expect(row[11]).toContain('Order ID: #SYV-2026-1042');
+    expect(row[11]).toContain('Delivery: 120');
+    expect(row[11]).toContain('Subtotal: 2400');
+    expect(row[11]).toContain('Total Payable: 2520');
     fetchMock.mockRestore();
   });
 });

@@ -76,19 +76,41 @@ export class GoogleSheetsService {
 
     const range = encodeURIComponent(`${this.tab}!A:O`);
     const url = `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
+    // Build a complete, format-independent note for sheet traceability.
+    const noteParts: string[] = [];
+    const pushUnique = (value: string) => {
+      const text = this.cell(value, true, 200);
+      if (text && !noteParts.some((n) => n.toLowerCase() === text.toLowerCase())) noteParts.push(text);
+    };
+    const anyOrder = order as any;
+    if (anyOrder.orderId) pushUnique(`Order ID: ${anyOrder.orderId}`);
+    if (order.note) {
+      String(order.note).split('|').map((s) => s.trim()).filter(Boolean).forEach(pushUnique);
+    }
+    if (anyOrder.deliveryCharge !== undefined && anyOrder.deliveryCharge !== null && !noteParts.some((n) => /^delivery\s*:/i.test(n))) {
+      pushUnique(`Delivery: ${anyOrder.deliveryCharge}`);
+    }
+    if (anyOrder.subtotal !== undefined && anyOrder.subtotal !== null && !noteParts.some((n) => /^subtotal\s*:/i.test(n))) {
+      pushUnique(`Subtotal: ${anyOrder.subtotal}`);
+    }
+    if (anyOrder.totalPayable !== undefined && anyOrder.totalPayable !== null && !noteParts.some((n) => /^(total payable|collect)\s*:/i.test(n))) {
+      pushUnique(`Total Payable: ${anyOrder.totalPayable}`);
+    }
+    const note = noteParts.join(' | ');
+
     const row = [
       new Date().toISOString(),
       this.cell(order.source || 'Telegram', true, 60),
       this.cell(meta.messageId, false, 50),
       this.cell(meta.chatId, false, 50),
       this.cell(order.name, true, 100),
-      this.cell(order.phone, false, 30),
+      this.cell(order.phone, true, 30), // keep +880... as text
       this.cell(order.address, true, 500),
       this.cell(order.product, true, 300),
       order.qty ?? 1,
       order.price ?? '',
       this.cell(order.payment, true, 60),
-      this.cell(order.note, true, 500),
+      this.cell(note, true, 500),
       meta.confidence,
       this.cell(meta.status, true, 30),
       this.cell(order.rawText, true, 1000),

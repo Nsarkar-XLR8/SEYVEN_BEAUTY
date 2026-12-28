@@ -60,6 +60,20 @@ export class GoogleSheetsService {
     const sheetId = this.sheetId;
     if (!sheetId) throw new Error('ORDER_INTAKE_GOOGLE_SHEET_ID missing');
     const token = await this.getAccessToken();
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+    const idRange = encodeURIComponent(`${this.tab}!C:D`);
+    const existingRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${idRange}`, {
+      headers,
+      signal: AbortSignal.timeout(15000),
+    });
+    if (existingRes.ok) {
+      const existing: any = await existingRes.json().catch(() => ({}));
+      const rows: string[][] = existing.values || [];
+      const rowIndex = rows.findIndex((r) => String(r[0] ?? '').trim() === String(meta.messageId) && String(r[1] ?? '').trim() === String(meta.chatId));
+      if (rowIndex >= 0) return `${this.tab}!A${rowIndex + 1}:O${rowIndex + 1}`;
+    }
+
     const range = encodeURIComponent(`${this.tab}!A:O`);
     const url = `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
     const row = [
@@ -81,7 +95,7 @@ export class GoogleSheetsService {
     ];
     const res = await fetch(url, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ values: [row] }),
       signal: AbortSignal.timeout(15000),
     });

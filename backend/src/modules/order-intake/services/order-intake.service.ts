@@ -6,7 +6,7 @@ import { OrderIntakeTelegramService } from './order-intake-telegram.service';
 import { GeminiOrderExtractorService } from './gemini-order-extractor.service';
 import {
   parseOrderText, formatOrderPreview, ParsedOrder, normalizePhone,
-  mergeParsedOrders, finalizeParsed, sanitizeCell, detectMultipleOrders,
+  finalizeParsed, sanitizeCell, detectMultipleOrders,
 } from '../order-intake.parser';
 
 const TEMPLATE_HINT = 'Caption/template diye pathan:\nName:\nPhone:\nAddress:\nProduct:\nQty:\nPrice:\nSource: Meta';
@@ -176,15 +176,114 @@ export class OrderIntakeService {
   private mergeCaptionAndAi(captionParsed: ParsedOrder, ai: any, rawText: string): ParsedOrder {
     const base: ParsedOrder = { ...captionParsed, rawText: rawText || captionParsed.rawText || '' };
     if (!ai || typeof ai !== 'object') { finalizeParsed(base); return base; }
-    const aiParsed: Partial<ParsedOrder> = {
-      name: this.s(ai.name), phone: this.s(ai.phone), address: this.s(ai.address), product: this.s(ai.product),
-      qty: this.q(ai.qty), price: this.p(ai.price), payment: this.s(ai.payment), source: this.s(ai.source),
-      note: this.s(ai.note), confidence: typeof ai.confidence === 'number' ? ai.confidence : undefined,
+
+    const aiItemsRaw = Array.isArray(ai.items) ? ai.items.filter((i: any) => i && String(i.name || '').trim()) : [];
+    const aiItems = aiItemsRaw.map((i: any) => ({
+      name: String(i.name).trim(),
+      qty: this.q(i.qty ?? i.quantity) ?? 1,
+      price: this.p(i.price ?? i.line_price ?? i.unit_price ?? i.amount),
+    }));
+
+    const aiProduct = aiItems.length > 0
+      ? aiItems.map((i: any) => {
+          const q = Number(i.qty) || 1;
+          return q > 1 ? `${i.name} x${q}` : i.name;
+        }).join(', ')
+      : this.s(ai.product);
+
+    const aiQtySum = aiItems.length > 0 ? aiItems.reduce((sum: number, i: any) => sum + (Number(i.qty) > 0 ? Number(i.qty) : 1), 0) : undefined;
+    const aiQty = aiQtySum ?? this.q(ai.qty ?? ai.quantity ?? ai.qty_total);
+
+    const aiSubtotal = this.p(ai.subtotal);
+    const aiDelivery = this.p(ai.delivery_charge ?? ai.delivery ?? ai.shipping_charge);
+    const aiTotalPayable = this.p(ai.total_payable ?? ai.total ?? ai.grand_total ?? ai.payable ?? ai.cod_amount ?? ai.amount_to_collect);
+    const aiPriceRaw = this.p(ai.price ?? ai.amount);
+    // Collectable priority: explicit total_payable > ai.price (if total missing) ; never use subtotal as price.
+    const aiCollectable = aiTotalPayable ?? aiPriceRaw;
+
+    const aiParsed: Partial<ParsedOrder> & { items?: any[] } = {
+      name: this.s(ai.name),
+      phone: this.s(ai.phone),
+      address: this.s(ai.address),
+      product: aiProduct,
+      items: aiItems.length ? aiItems : undefined,
+      qty: aiQty,
+      price: aiCollectable,
+      subtotal: aiSubtotal,
+      deliveryCharge: aiDelivery,
+      totalPayable: aiTotalPayable ?? aiCollectable,
+      orderId: this.s(ai.order_id ?? ai.orderId),
+      payment: this.s(ai.payment),
+      source: this.s(ai.source),
+      note: this.s(ai.note),
     };
-    const merged = mergeParsedOrders(base, aiParsed);
+
+    // Dynamic merge: fill missing from AI, but VERIFY money/qty against deterministic signals.
+    const merged: ParsedOrder = { ...base, missing: [], confidence: 0, rawText: rawText || base.rawText || '' };
+
+    // identity/product fields: prefer base if valid, else AI
+    for (const key of ['name', 'phone', 'address', 'product', 'payment', 'source', 'orderId'] as const) {
+      const pv = (base as any)[key];
+      const av = (aiParsed as any)[key];
+      const hasP = pv !== undefined && pv !== null && String(pv).trim() !== '' && !(key === 'phone' && !/^\+8801[3-9]\d{8}$/.test(String(pv)));
+      const hasA = av !== undefined && av !== null && String(av).trim() !== '' && !(key === 'phone' && !/^\+8801[3-9]\d{8}$/.test(String(av)));
+      (merged as any)[key] = hasP ? pv : (hasA ? av : pv);
+    }
+
+    // items: prefer AI items when they exist, else base items
+    const baseItems = Array.isArray((base as any).items) ? (base as any).items : [];
+    merged.items = aiItems.length ? aiItems : (baseItems.length ? baseItems : undefined);
+
+    // qty: deterministic sum from items wins; else max of sane values
+    const itemQtySum = Array.isArray(merged.items) && merged.items.length > 0
+      ? merged.items.reduce((sum: number, i: any) => sum + (Number(i?.qty) > 0 ? Number(i.qty) : 1), 0)
+      : undefined;
+    const baseQty = Number(base.qty) > 0 ? Number(base.qty) : undefined;
+    if (itemQtySum && itemQtySum > 0) {
+      merged.qty = itemQtySum;
+    } else {
+      merged.qty = baseQty ?? (Number(aiParsed.qty) > 0 ? Number(aiParsed.qty) : undefined);
+    }
+
+    // money: collectable (total payable) wins. Never let subtotal override a known total payable.
+    const baseCollectable = this.p((base as any).totalPayable ?? base.price);
+    const baseSubtotal = this.p((base as any).subtotal);
+    const baseDelivery = this.p((base as any).deliveryCharge);
+    const hasExplicitBaseTotal = this.p((base as any).totalPayable) !== undefined;
+
+    merged.subtotal = baseSubtotal ?? aiSubtotal;
+    merged.deliveryCharge = baseDelivery ?? aiDelivery;
+    merged.totalPayable = hasExplicitBaseTotal ? baseCollectable : (aiTotalPayable ?? baseCollectable ?? aiCollectable);
+    merged.price = merged.totalPayable ?? baseCollectable ?? aiCollectable;
+
+    // Guard: if AI gave a price equal to subtotal but we know a different total payable, keep total payable.
+    if (merged.totalPayable && aiPriceRaw && merged.subtotal && aiPriceRaw === merged.subtotal && merged.totalPayable !== aiPriceRaw) {
+      merged.price = merged.totalPayable;
+    }
+    // Guard: if only one money exists and it matches subtotal while delivery exists, total likely subtotal+delivery; prefer AI/explicit total only.
+    // (no guess if ambiguous)
+
+    // note merge
+    const notes: string[] = [];
+    const pushNote = (v: any) => { const s = this.s(v); if (s && !notes.some((n) => n.toLowerCase() === s.toLowerCase())) notes.push(s); };
+    pushNote(base.note);
+    pushNote(aiParsed.note);
+    // auto-correction markers for auditability
+    if (aiPriceRaw && merged.price && aiPriceRaw !== merged.price) pushNote(`auto-corrected price ${aiPriceRaw}->${merged.price} (collectable)`);
+    if (aiParsed.qty && merged.qty && Number(aiParsed.qty) !== Number(merged.qty)) pushNote(`auto-corrected qty ${aiParsed.qty}->${merged.qty} (total units)`);
+    merged.note = notes.join(' | ') || undefined;
+
     if (!merged.source) merged.source = 'Meta';
+    if (merged.phone) merged.phone = merged.phone; // normalized in finalize
     if (!merged.rawText && ai.raw_text) merged.rawText = String(ai.raw_text).slice(0, 1000);
+
     finalizeParsed(merged);
+    // if AI was unreliable, keep confidence conservative
+    const aiConf = Math.max(0, Math.min(1, Number(ai.confidence) || 0));
+    const aiMissing = Array.isArray(ai.missing_fields) ? ai.missing_fields.length : 0;
+    if ((aiConf > 0 && aiConf < 0.7) || aiMissing > 0) {
+      merged.confidence = Number(Math.min(merged.confidence, aiConf || merged.confidence).toFixed(2));
+    }
     return merged;
   }
 
@@ -234,9 +333,10 @@ export class OrderIntakeService {
     }
 
     if (lower.startsWith('/retry')) {
-      const last = await this.prisma.orderIntakeDraft.findFirst({ where: { chatId, status: { in: ['FAILED', 'NEEDS_REVIEW', 'PARSED'] as any } }, orderBy: { createdAt: 'desc' } }).catch(() => null);
+      const last = await this.prisma.orderIntakeDraft.findFirst({ where: { chatId, status: { in: ['FAILED', 'NEEDS_REVIEW', 'PARSED', 'CONFIRMED'] as any } }, orderBy: { createdAt: 'desc' } }).catch(() => null);
       if (!last) { await this.tg.sendMessage(chatId, 'Retry korar moto draft nai.'); return; }
       if (last.status === 'FAILED') { await this.confirmDraft(last.id, chatId); return; }
+      if (last.status === 'CONFIRMED') { await this.confirmDraft(last.id, chatId, true); return; }
       await this.reextractDraft(last, chatId);
       return;
     }
@@ -328,7 +428,7 @@ export class OrderIntakeService {
     return { ok: true, status };
   }
 
-  async confirmDraft(draftId: string, chatId: string) {
+  async confirmDraft(draftId: string, chatId: string, allowStuck = false) {
     const draft = await this.prisma.orderIntakeDraft.findUnique({ where: { id: draftId } });
     if (!draft) { await this.tg.sendMessage(chatId, 'Draft not found.'); return; }
     if (draft.status === 'APPENDED') { await this.tg.sendMessage(chatId, 'Already appended (duplicate blocked).'); return; }
@@ -340,7 +440,23 @@ export class OrderIntakeService {
       await this.tg.sendMessage(chatId, `Confirm blocked. Missing: ${missing.join(', ')}`);
       return;
     }
-    await this.prisma.orderIntakeDraft.update({ where: { id: draft.id }, data: { status: 'CONFIRMED' } });
+    const claim = await this.prisma.orderIntakeDraft.updateMany({
+      where: {
+        id: draft.id,
+        ...(allowStuck
+          ? { OR: [
+              { status: { notIn: ['APPENDED', 'CANCELLED', 'CONFIRMED'] } as any },
+              { status: 'CONFIRMED', updatedAt: { lt: new Date(Date.now() - 120000) } },
+            ] }
+          : { status: { notIn: ['APPENDED', 'CANCELLED', 'CONFIRMED'] } as any }),
+      },
+      data: { status: 'CONFIRMED' } as any,
+    });
+    if (claim.count === 0) {
+      const fresh = await this.prisma.orderIntakeDraft.findUnique({ where: { id: draft.id } }).catch(() => null);
+      await this.tg.sendMessage(chatId, fresh?.status === 'APPENDED' ? 'Already appended (duplicate blocked).' : 'Confirm already in progress. Please wait.');
+      return;
+    }
     try {
       const ref = await this.sheets.appendOrder(parsed, { messageId: draft.messageId, chatId: draft.chatId, status: 'CONFIRMED', confidence: Number(draft.confidence || parsed.confidence || 0) });
       await this.prisma.orderIntakeDraft.update({ where: { id: draft.id }, data: { status: 'APPENDED', sheetRowHash: String(ref).slice(0, 100), errorMessage: null } });
@@ -374,6 +490,8 @@ export class OrderIntakeService {
       await this.tg.answerCallbackQuery(id, 'Draft not found');
       return;
     }
+    const msgId = callback.message?.message_id;
+    if (msgId) await this.tg.editMessageReplyMarkup(chatId, Number(msgId));
     if (action === 'cancel') {
       await this.tg.answerCallbackQuery(id, 'Cancelling...');
       await this.cancelDraft(draftId, chatId);
@@ -381,7 +499,5 @@ export class OrderIntakeService {
       await this.tg.answerCallbackQuery(id, 'Confirming...');
       await this.confirmDraft(draftId, chatId);
     }
-    const msgId = callback.message?.message_id;
-    if (msgId) await this.tg.editMessageReplyMarkup(chatId, Number(msgId));
   }
 }

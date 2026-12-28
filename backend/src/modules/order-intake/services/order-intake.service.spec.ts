@@ -31,6 +31,17 @@ describe('OrderIntakeService (text-only)', () => {
           if (d) Object.assign(d, data);
           return d;
         }),
+        updateMany: jest.fn(async ({ where, data }: any) => {
+          const d = draftStore.find((x) => x.id === where.id);
+          if (!d) return { count: 0 };
+          const ors = where.OR;
+          const notIn = where.status?.notIn || (ors ? ['APPENDED','CANCELLED','CONFIRMED'] : []);
+          const blocked = notIn.includes(d.status);
+          const staleOk = ors ? (d.status === 'CONFIRMED' && d.updatedAt && d.updatedAt < (ors[1]?.updatedAt?.lt?.getTime?.() ?? 0)) : false;
+          if (blocked && !staleOk) return { count: 0 };
+          Object.assign(d, data);
+          return { count: 1 };
+        }),
       },
     };
     sheets = { appendOrder: jest.fn(async () => 'ORDERS!A2:O2') };
@@ -119,6 +130,43 @@ describe('OrderIntakeService (text-only)', () => {
     expect(sheets.appendOrder).toHaveBeenCalledTimes(1);
   });
 
+  it('prefers dynamic AI items, summed qty and total payable over regex fallback', async () => {
+    gemini.extractFromText.mockResolvedValue({
+      name: 'Tanvir Ahmed',
+      phone: '+8801712345678',
+      address: 'House 14, Road 6, Chashara, Fatullah, Narayanganj',
+      product: 'Moisturizer (125 ml), Blue Serum (50 ml)',
+      items: [
+        { name: 'Moisturizer (125 ml)', qty: 1, price: 750 },
+        { name: 'Blue Serum (50 ml)', qty: 2, price: 1650 },
+      ],
+      qty: 3,
+      price: 2400, // AI wrongly gives subtotal
+      subtotal: 2400,
+      delivery_charge: 120,
+      total_payable: 2520,
+      payment: 'COD',
+      source: 'Meta',
+      note: '',
+      confidence: 1,
+      missing_fields: [],
+    });
+    await service.handleUpdate(msg('Items Ordered:\n1. Moisturizer (125 ml) - Qty: 1 | 750\n2. Blue Serum (50 ml) - Qty: 2 | 1,650\nSubtotal: 2,400\nDelivery Charge: 120\nTotal Payable: 2,520\nName: Tanvir Ahmed\nPhone: 01712-345678\nAddress: House 14, Road 6, Chashara, Fatullah, Narayanganj'));
+    expect(draftStore[0].finalJson.price).toBe(2520); // corrected to total payable
+    expect(draftStore[0].finalJson.qty).toBe(3);
+    expect(draftStore[0].finalJson.product).toContain('Moisturizer (125 ml)');
+    expect(draftStore[0].finalJson.product).toContain('Blue Serum (50 ml) x2');
+    expect(draftStore[0].finalJson.items).toHaveLength(2);
+  });
+
+  it('blocks concurrent confirms to a single sheet append', async () => {
+    const text = 'Name: Rahim\nPhone: 01712345678\nAddress: Dhanmondi, Dhaka\nProduct: Serum\nPrice: 1450';
+    await service.handleUpdate(msg(text));
+    const id = draftStore[0].id;
+    await Promise.all([service.confirmDraft(id, '100'), service.confirmDraft(id, '100'), service.confirmDraft(id, '100')]);
+    expect(sheets.appendOrder).toHaveBeenCalledTimes(1);
+  });
+
   it('supports reply-based field edit', async () => {
     const text = 'Name: Rahim\nAddress: Dhanmondi, Dhaka\nProduct: Serum\nPrice: 1450';
     await service.handleUpdate(msg(text));
@@ -162,7 +210,8 @@ describe('GoogleSheetsService cell sanitization', () => {
       missing: [],
       confidence: 1,
     }, { messageId: '10', chatId: '-100123', status: 'CONFIRMED', confidence: 1 });
-    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    const postCall = fetchMock.mock.calls.find((c: any) => String(c?.[1]?.method || '').toUpperCase() === 'POST' && String(c?.[0] || '').includes(':append'));
+    const body = JSON.parse(String((postCall?.[1] as any)?.body));
     const row = body.values[0];
     expect(row[4]).toBe("'=CMD|\"/c calc\"!A0");
     expect(row[5]).toBe('+8801712345678');

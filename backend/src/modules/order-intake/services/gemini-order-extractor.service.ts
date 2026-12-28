@@ -1,11 +1,18 @@
 ﻿import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
+export interface GeminiOrderItem {
+  name?: string;
+  qty?: number;
+  price?: number;
+}
+
 export interface GeminiOrderExtract {
   name?: string;
   phone?: string;
   address?: string;
   product?: string;
+  items?: GeminiOrderItem[];
   qty?: number;
   price?: number;
   payment?: string;
@@ -27,39 +34,44 @@ export class GeminiExtractError extends Error {
 }
 
 const TEXT_ORDER_PROMPT = `You are a precise order-data extractor for a Bangladeshi ecommerce store.
-The input is a raw Telegram message containing an order pasted/copied from Meta/Facebook ads lead forms, Messenger, WhatsApp, or typed free-form (Bangla, Banglish, or English, messy formatting, emojis, timestamps, URLs).
+Input can be ANY format: template, free-form, Bangla/Banglish/English, messy copy-paste, bullets, numbered lists, screenshots-to-text, Meta lead forms, Messenger/WhatsApp/Telegram messages. Do NOT rely on any fixed template.
 
-Return ONLY a single valid JSON object with these exact keys:
-name, phone, address, product, qty, price, payment, source, note, confidence, missing_fields, raw_text
+Return ONLY one valid JSON object with these exact keys:
+name, phone, address, product, items, qty, price, subtotal, delivery_charge, total_payable, order_id, payment, source, note, confidence, missing_fields, raw_text
 
-Field rules:
-- name: customer full name. Strip labels, phones, emojis.
-- phone: Bangladeshi mobile number, canonical +8801XXXXXXXXX. Accept 01..., +88 01..., 8801..., spaces/dashes, Bangla digits (০-৯). Never invent or alter digits.
-- address: full delivery address including area/thana/district/landmark, single line. Strip "Address:" label.
-- product: item/product name(s) as seen; strip internal SKUs. If multiple items, join with ", ".
-- qty: integer count (default 1). Understand "2 pcs", "x2", "quantity: 2".
-- price: positive number = COD / total payable amount in BDT. If multiple amounts appear (product price + delivery charge + COD), prefer COD / Total / Payable, never sum them. Understand "৳", "Tk", "BDT", "1,500/-", ranges (take final).
-- payment: "COD" if cash on delivery, else as stated (e.g. Prepaid, bKash). Default "COD" when COD is implied.
-- source: "Meta" for Facebook/Meta/Page/Messenger/Inbox/Ads, "WhatsApp", "Telegram", "Website", else as stated; default "Meta".
-- note: district/zone, landmark, delivery instructions, advance/discount, anything not in other fields. Join multiple with " | ".
-- missing_fields: array of required field names you could NOT find among: name, phone, address, product, price.
-- confidence: number 0-1 for how reliably all required fields were extracted.
-- raw_text: the cleaned order text you read (max 1000 chars).
+Rules (dynamic, meaning-based):
+- name: customer full name only.
+- phone: Bangladeshi mobile, canonical +8801XXXXXXXXX. Accept 01..., 8801..., +8801..., spaces/dashes, Bangla digits (?-?). Never invent/alter digits.
+- address: full delivery address (house/road/area/thana/district/landmark) as one line.
+- items: array of EVERY distinct product line, each {"name": string, "qty": integer >= 1, "price": number | null}. Capture all items dynamically (numbered, bulleted, comma-separated, multiline). Never drop/merge items.
+- product: comma-joined item names in order (add " x<qty>" when qty > 1).
+- qty: TOTAL units across ALL items = sum(items.qty). If there are 2 item lines qty 1 and 1 then qty MUST be 2 (not 1).
+- subtotal: product subtotal if explicitly present, else null.
+- delivery_charge: delivery/shipping charge if present, else null.
+- total_payable: final customer-payable amount (Total Payable / Grand Total / Amount to collect / COD amount) if present, else null.
+- price: the final collectable amount customer must pay. MUST equal total_payable when total_payable exists. NEVER use Subtotal as price when a total payable/grand total/COD payable exists.
+- payment: "COD" for cash-on-delivery/cod, else stated method. Default "COD" when COD implied.
+- order_id: order/invoice/reference id if present, else null.
+- source: "Meta" for Facebook/Meta/Messenger/Inbox/Page/Ads, "WhatsApp", "Telegram", "Website", else as stated; default "Meta".
+- note: extra useful info not in fields (order id, delivery note, landmark, advance/discount) joined by " | ". Do NOT lose order id.
+- missing_fields: required fields you could NOT confidently find from: name, phone, address, product, price.
+- confidence: 0-1.
+- raw_text: cleaned readable source text (max 1000 chars).
 
 Hard rules:
-- NEVER guess or fabricate a missing value. Use null or empty string when unknown.
-- Ignore forwarded headers, timestamps, URLs, "New Lead", "Reply to this message", and bot/chat chrome.
-- Do not merge two different orders into one object. If the message clearly contains 2+ different phone numbers or customers, extract only the first order and note "MULTIPLE_ORDERS" in note.
+- NEVER guess/fabricate missing values. Use null/"" when unknown.
+- Ignore timestamps, URLs, forwarded headers, "New Lead", chat chrome.
+- Do not merge two different orders/customers. If multiple orders detected, extract only first and add "MULTIPLE_ORDERS" in note.
 
 Examples:
-Input: "New Lead\nName: Rahim Ahmed\nMobile: 01712-345678\nAddress: House 12, Road 4, Dhanmondi, Dhaka\nProduct: Vitamin C Serum x2\nCOD Amount: ৳1,450"
-Output: {"name":"Rahim Ahmed","phone":"+8801712345678","address":"House 12, Road 4, Dhanmondi, Dhaka","product":"Vitamin C Serum","qty":2,"price":1450,"payment":"COD","source":"Meta","note":"","confidence":1,"missing_fields":[],"raw_text":"Name: Rahim Ahmed Mobile: 01712-345678 Address: House 12, Road 4, Dhanmondi, Dhaka Product: Vitamin C Serum x2 COD Amount: ৳1,450"}
+Input: "New Lead\nName: Rahim Ahmed\nMobile: 01712-345678\nAddress: House 12, Road 4, Dhanmondi, Dhaka\nProduct: Vitamin C Serum x2\nCOD Amount: ?1,450"
+Output: {"name":"Rahim Ahmed","phone":"+8801712345678","address":"House 12, Road 4, Dhanmondi, Dhaka","product":"Vitamin C Serum x2","items":[{"name":"Vitamin C Serum","qty":2,"price":null}],"qty":2,"price":1450,"subtotal":null,"delivery_charge":null,"total_payable":1450,"order_id":null,"payment":"COD","source":"Meta","note":"","confidence":1,"missing_fields":[],"raw_text":"Name: Rahim Ahmed Mobile: 01712-345678 Address: House 12, Road 4, Dhanmondi, Dhaka Product: Vitamin C Serum x2 COD Amount: ?1,450"}
 
 Input: "sadia islam 01812345678 mirpur 10 dhaka beauty cream 2pcs cod 1200 tk"
-Output: {"name":"sadia islam","phone":"+8801812345678","address":"Mirpur 10, Dhaka","product":"Beauty Cream","qty":2,"price":1200,"payment":"COD","source":"Meta","note":"","confidence":0.95,"missing_fields":[],"raw_text":"sadia islam 01812345678 mirpur 10 dhaka beauty cream 2pcs cod 1200 tk"}
+Output: {"name":"sadia islam","phone":"+8801812345678","address":"Mirpur 10, Dhaka","product":"Beauty Cream x2","items":[{"name":"Beauty Cream","qty":2,"price":null}],"qty":2,"price":1200,"subtotal":null,"delivery_charge":null,"total_payable":1200,"order_id":null,"payment":"COD","source":"Meta","note":"","confidence":0.95,"missing_fields":[],"raw_text":"sadia islam 01812345678 mirpur 10 dhaka beauty cream 2pcs cod 1200 tk"}
 
-Input: "Name: Karim\nPhone: 01711112222\nProduct: Sunscreen\nTotal: ৳850\nDelivery: 70"
-Output: {"name":"Karim","phone":"+8801711112222","address":null,"product":"Sunscreen","qty":1,"price":850,"payment":"COD","source":"Meta","note":"Delivery: 70","confidence":0.75,"missing_fields":["address"],"raw_text":"Name: Karim Phone: 01711112222 Product: Sunscreen Total: ৳850 Delivery: 70"}
+Input: "Order Summary:\n? Order ID: #SYV-2026-1042\nItems Ordered:\n1. Simple Kind to Skin Hydrating Light Moisturizer (125 ml) ? Qty: 1 | ?750\n2. SKIN1004 Madagascar Centella Hyalu-Cica Blue Serum (50 ml) ? Qty: 1 | ?1,650\nBilling Summary:\n? Subtotal: ?2,400\n? Delivery Charge: ?120\n? Total Payable: ?2,520\n? Payment Method: Cash on Delivery\nDelivery Details:\n? Name: Tanvir Ahmed\n? Phone: 01712-345678\n? Address: House 14, Road 6, Chashara, Fatullah, Narayanganj"
+Output: {"name":"Tanvir Ahmed","phone":"+8801712345678","address":"House 14, Road 6, Chashara, Fatullah, Narayanganj","product":"Simple Kind to Skin Hydrating Light Moisturizer (125 ml), SKIN1004 Madagascar Centella Hyalu-Cica Blue Serum (50 ml)","items":[{"name":"Simple Kind to Skin Hydrating Light Moisturizer (125 ml)","qty":1,"price":750},{"name":"SKIN1004 Madagascar Centella Hyalu-Cica Blue Serum (50 ml)","qty":1,"price":1650}],"qty":2,"price":2520,"subtotal":2400,"delivery_charge":120,"total_payable":2520,"order_id":"#SYV-2026-1042","payment":"COD","source":"Meta","note":"Order ID: #SYV-2026-1042","confidence":1,"missing_fields":[],"raw_text":"Order ID: #SYV-2026-1042 Items: 1. Simple Kind to Skin Hydrating Light Moisturizer (125 ml) Qty 1 750 2. SKIN1004 Madagascar Centella Hyalu-Cica Blue Serum (50 ml) Qty 1 1650 Subtotal 2400 Delivery Charge 120 Total Payable 2520 Name Tanvir Ahmed Phone 01712-345678 Address House 14, Road 6, Chashara, Fatullah, Narayanganj"}
 
 Message to extract:
 `;

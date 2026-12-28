@@ -93,6 +93,45 @@ describe('order-intake.parser (text-only)', () => {
     expect(sanitizeCell('Normal Name')).toBe('Normal Name');
   });
 
+  it('parses real-world Order Summary format dynamically (bullets, items, totals)', () => {
+    const p = parseOrderText([
+      'Order Summary:',
+      '? Order ID: #SYV-2026-1042',
+      '? Date: 27 December 2026',
+      '',
+      'Items Ordered:',
+      '1. Simple Kind to Skin Hydrating Light Moisturizer (125 ml) - Qty: 1 | 750',
+      '2. SKIN1004 Madagascar Centella Hyalu-Cica Blue Serum (50 ml) - Qty: 1 | 1650',
+      '',
+      'Billing Summary:',
+      '? Subtotal: 2,400',
+      '? Delivery Charge: 120',
+      '? Total Payable: 2,520',
+      '? Payment Method: Cash on Delivery',
+      '',
+      'Delivery Details:',
+      '? Name: Tanvir Ahmed',
+      '? Phone: 01712-345678',
+      '? Address: House 14, Road 6, Chashara, Fatullah, Narayanganj',
+      '',
+      'Estimated Delivery: 2?3 business days.',
+    ].join('\n'));
+    expect(p.missing).toEqual([]);
+    expect(p.name).toBe('Tanvir Ahmed');
+    expect(p.phone).toBe('+8801712345678');
+    expect(p.address).toContain('Chashara');
+    expect(p.items?.length).toBe(2);
+    expect(p.qty).toBe(2);
+    expect(p.price).toBe(2520);
+    expect(p.totalPayable).toBe(2520);
+    expect(p.subtotal).toBe(2400);
+    expect(p.deliveryCharge).toBe(120);
+    expect(p.payment).toBe('COD');
+    expect(p.orderId).toContain('SYV-2026-1042');
+    expect(p.product).toContain('Simple Kind to Skin Hydrating Light Moisturizer (125 ml)');
+    expect(p.product).toContain('SKIN1004 Madagascar Centella Hyalu-Cica Blue Serum (50 ml)');
+  });
+
   it('finalizeParsed recomputes confidence', () => {
     const p = parseOrderText('Name: A\nPhone: 01712345678');
     finalizeParsed(p);

@@ -15,7 +15,6 @@ import {
 } from 'lucide-react';
 import { useAdmin } from '@/context/admin-context';
 import { formatBdt } from '@/lib/formatters';
-import { OrdersCalendar } from '@/components/orders/orders-calendar';
 
 export default function AdminOverviewPage() {
   const { orders, staffUser } = useAdmin();
@@ -140,10 +139,7 @@ export default function AdminOverviewPage() {
         </Link>
       </div>
 
-      {/* 3. Monthly Delivery & Return Calendar (auto-updates from live orders) */}
-      <OrdersCalendar orders={orders} />
-
-      {/* 4. Live Fulfillment Queue Table (Adaptive Mobile Card Stack on <640px, Table on Laptop) */}
+      {/* 3. Live Fulfillment Queue Table (Adaptive Mobile Card Stack on <640px, Table on Laptop) */}
       <div className="bg-white border border-[#E6DFD5] rounded-lg p-5 sm:p-6 space-y-4 shadow-xs">
         <div className="flex items-center justify-between pb-3 border-b border-[#E6DFD5]">
           <div>

@@ -33,14 +33,13 @@ import {
   Copy,
   CalendarDays,
   List,
-  ChevronDown,
 } from 'lucide-react';
 import { useAdmin } from '@/context/admin-context';
 import { AdminOrder, OrderStatus, CODVerificationStatus } from '@/types/admin';
 import { formatBdt } from '@/lib/formatters';
 import { ManualOrderModal } from '@/components/orders/manual-order-modal';
 import { ReplacementOrderModal } from '@/components/orders/replacement-order-modal';
-import { OrdersCalendar } from '@/components/orders/orders-calendar';
+import { OrdersCalendarView } from '@/components/orders/orders-calendar-view';
 
 export default function AdminOrdersDeskPage() {
   const { orders, updateOrderStatus, saveResellerDispatch, updateOrderReturn, updateCODVerification, assignCourier, deleteOrder, refreshOrders, isSyncingOrders } = useAdmin();
@@ -433,23 +432,32 @@ export default function AdminOrdersDeskPage() {
           ))}
         </div>
 
-        {/* View Switcher (dropdown) */}
-        <div className="relative self-start">
-          <select
-            aria-label="Select view"
-            value={viewMode}
-            onChange={(e) => setViewMode(e.target.value as 'calendar' | 'list')}
-            className="appearance-none pl-9 pr-8 py-2 bg-white border border-[#E6DFD5] rounded-lg text-[11px] font-mono text-[#1C1917] focus:border-[#C7A97B] focus:outline-none cursor-pointer"
+        {/* View Switcher (segmented control) */}
+        <div className="inline-flex items-center p-1 bg-white border border-[#E6DFD5] rounded-lg text-[11px] font-mono self-start">
+          <button
+            type="button"
+            onClick={() => setViewMode('list')}
+            className={`px-3 py-1.5 rounded-md transition-colors cursor-pointer flex items-center gap-1.5 ${
+              viewMode === 'list'
+                ? 'bg-[#1C1917] text-[#C7A97B] font-bold'
+                : 'text-[#1C1917]/70 hover:text-[#1C1917]'
+            }`}
           >
-            <option value="list">List View</option>
-            <option value="calendar">Calendar View</option>
-          </select>
-          {viewMode === 'calendar' ? (
-            <CalendarDays className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[#C7A97B] pointer-events-none" />
-          ) : (
-            <List className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[#C7A97B] pointer-events-none" />
-          )}
-          <ChevronDown className="w-3.5 h-3.5 absolute right-2.5 top-1/2 -translate-y-1/2 text-[#1C1917]/50 pointer-events-none" />
+            <List className="w-3.5 h-3.5" />
+            <span>List View</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('calendar')}
+            className={`px-3 py-1.5 rounded-md transition-colors cursor-pointer flex items-center gap-1.5 ${
+              viewMode === 'calendar'
+                ? 'bg-[#1C1917] text-[#C7A97B] font-bold'
+                : 'text-[#1C1917]/70 hover:text-[#1C1917]'
+            }`}
+          >
+            <CalendarDays className="w-3.5 h-3.5" />
+            <span>Calendar View</span>
+          </button>
         </div>
       </div>
 
@@ -499,9 +507,22 @@ export default function AdminOrdersDeskPage() {
       </>
       )}
 
-      {/* Monthly Calendar View — always shows both Delivered & Returned together */}
+      {/* Monthly Calendar View — channel filter shared, status & search isolated inside calendar */}
       {viewMode === 'calendar' && (
-        <OrdersCalendar orders={calendarOrders} onSelectOrder={setSelectedOrder} variant="page" />
+        <OrdersCalendarView
+          orders={orders.filter((o) =>
+            fulfillmentFilter === 'ALL'
+              ? true
+              : fulfillmentFilter === 'RESELLER'
+              ? o.fulfillmentChannel === 'RESELLER'
+              : o.fulfillmentChannel !== 'RESELLER',
+          )}
+          onSelectOrder={setSelectedOrder}
+          onVerifyCod={setVerifyingOrder}
+          onAdvanceStatus={handleAdvanceStatus}
+          onRequestDelete={setConfirmDeleteOrder}
+          getPreviousReturns={getPreviousReturns}
+        />
       )}
 
       {viewMode === 'list' && (

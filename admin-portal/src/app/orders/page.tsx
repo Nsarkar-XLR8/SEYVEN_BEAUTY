@@ -31,17 +31,21 @@ import {
   Gift,
   Building2,
   Copy,
+  CalendarDays,
+  List,
 } from 'lucide-react';
 import { useAdmin } from '@/context/admin-context';
 import { AdminOrder, OrderStatus, CODVerificationStatus } from '@/types/admin';
 import { formatBdt } from '@/lib/formatters';
 import { ManualOrderModal } from '@/components/orders/manual-order-modal';
 import { ReplacementOrderModal } from '@/components/orders/replacement-order-modal';
+import { OrdersCalendar } from '@/components/orders/orders-calendar';
 
 export default function AdminOrdersDeskPage() {
   const { orders, updateOrderStatus, saveResellerDispatch, updateOrderReturn, updateCODVerification, assignCourier, deleteOrder, refreshOrders, isSyncingOrders } = useAdmin();
 
   const [selectedStatus, setSelectedStatus] = useState<string>('ALL');
+  const [viewMode, setViewMode] = useState<'calendar' | 'list'>('calendar');
   const [fulfillmentFilter, setFulfillmentFilter] = useState<'ALL' | 'IN_HOUSE' | 'RESELLER'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedOrder, setSelectedOrder] = useState<AdminOrder | null>(null);
@@ -295,27 +299,29 @@ export default function AdminOrdersDeskPage() {
     { label: 'Returned', value: 'RETURNED', count: orders.filter((o) => o.status === 'RETURNED').length },
   ];
 
-  const filteredOrders = orders.filter((o) => {
+  const calendarOrders = orders.filter((o) => {
     const matchesChannel =
       fulfillmentFilter === 'ALL'
         ? true
         : fulfillmentFilter === 'RESELLER'
         ? o.fulfillmentChannel === 'RESELLER'
         : o.fulfillmentChannel !== 'RESELLER';
-    const matchesStatus =
-      selectedStatus === 'ALL'
-        ? true
-        : selectedStatus === 'FLAGGED'
-        ? o.codVerification === 'FLAGGED' || o.fraudAnalysis?.riskLevel === 'HIGH_RISK'
-        : o.status === selectedStatus;
     const matchesSearch =
       o.id.toLowerCase().includes(searchQuery.toLowerCase()) ||
       o.customerName.toLowerCase().includes(searchQuery.toLowerCase()) ||
       o.customerPhone.includes(searchQuery) ||
       (o.supplierName && o.supplierName.toLowerCase().includes(searchQuery.toLowerCase())) ||
       (o.consignmentId && o.consignmentId.toLowerCase().includes(searchQuery.toLowerCase()));
-    return matchesChannel && matchesStatus && matchesSearch;
+    return matchesChannel && matchesSearch;
   });
+
+  const filteredOrders = calendarOrders.filter((o) =>
+    selectedStatus === 'ALL'
+      ? true
+      : selectedStatus === 'FLAGGED'
+      ? o.codVerification === 'FLAGGED' || o.fraudAnalysis?.riskLevel === 'HIGH_RISK'
+      : o.status === selectedStatus,
+  );
 
   const handleAdvanceStatus = async (order: AdminOrder, nextStatus: OrderStatus) => {
     const res = await updateOrderStatus(order.id, nextStatus, `Advanced stage to ${nextStatus}`);
@@ -425,6 +431,28 @@ export default function AdminOrdersDeskPage() {
             </button>
           ))}
         </div>
+
+        {/* View Toggle */}
+        <div className="inline-flex items-center p-1 bg-white border border-[#E6DFD5] rounded-lg text-[11px] font-mono self-start">
+          {([
+            { id: 'calendar', label: 'Calendar', Icon: CalendarDays },
+            { id: 'list', label: 'List', Icon: List },
+          ] as const).map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setViewMode(id)}
+              className={`px-3 py-1.5 rounded-md transition-colors cursor-pointer flex items-center gap-1.5 ${
+                viewMode === id
+                  ? 'bg-[#1C1917] text-[#C7A97B] font-bold'
+                  : 'text-[#1C1917]/70 hover:text-[#1C1917]'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* Filter Tabs */}
@@ -468,6 +496,13 @@ export default function AdminOrdersDeskPage() {
         />
       </div>
 
+      {/* Monthly Calendar View — always shows both Delivered & Returned together */}
+      {viewMode === 'calendar' && (
+        <OrdersCalendar orders={calendarOrders} onSelectOrder={setSelectedOrder} />
+      )}
+
+      {viewMode === 'list' && (
+      <>
       {/* ========================================================================= */}
       {/* 1. MOBILE CARD VIEW (<640px)                                              */}
       {/* ========================================================================= */}
@@ -743,6 +778,8 @@ export default function AdminOrdersDeskPage() {
           </tbody>
         </table>
       </div>
+      </>
+      )}
 
       {/* ========================================================================= */}
       {/* 3. SLIDE-OVER INSPECTION DRAWER (LAPTOP & MOBILE ADAPTIVE)                */}

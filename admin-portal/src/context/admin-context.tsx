@@ -424,28 +424,43 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
     const apiUrl = API_BASE_URL;
     setIsSyncingOrders(true);
     try {
-      const res = await adminFetch(`${apiUrl}/orders`, {}, handleUnauthorized);
-      if (res.ok) {
+      const limit = 100;
+      const firstRes = await adminFetch(`${apiUrl}/orders?limit=${limit}&page=1`, {}, handleUnauthorized);
+      if (!firstRes.ok) return;
+      const firstData = await firstRes.json();
+      const firstList = firstData?.items || (Array.isArray(firstData) ? firstData : null);
+      if (!Array.isArray(firstList)) return;
+
+      // Load all pages so older months are never cut off at the 100-order cap
+      const allRaw: any[] = [...firstList];
+      const totalPages =
+        Number(firstData?.totalPages) ||
+        Math.ceil(Number(firstData?.total || firstList.length) / limit) ||
+        1;
+      for (let page = 2; page <= Math.min(totalPages, 20); page++) {
+        const res = await adminFetch(`${apiUrl}/orders?limit=${limit}&page=${page}`, {}, handleUnauthorized);
+        if (!res.ok) break;
         const data = await res.json();
-        const list = data?.items || (Array.isArray(data) ? data : null);
-        if (Array.isArray(list)) {
-          const normalized = list.map((o: any) => {
-            const trackId = o.consignmentId || o.courierBookingId || o.trackingCode;
-            return {
-              ...o,
-              id: o.orderNumber || o.id,
-              consignmentId: trackId,
-              courierTrackingUrl:
-                o.courierTrackingUrl ||
-                (trackId
-                  ? `https://merchant.pathao.com/tracking?consignment_id=${trackId}`
-                  : undefined),
-            };
-          });
-          setOrders(normalized);
-          safeStorageSet(STORAGE_KEYS.ORDERS, JSON.stringify(normalized));
-        }
+        const list = data?.items;
+        if (!Array.isArray(list) || list.length === 0) break;
+        allRaw.push(...list);
       }
+
+      const normalized = allRaw.map((o: any) => {
+        const trackId = o.consignmentId || o.courierBookingId || o.trackingCode;
+        return {
+          ...o,
+          id: o.orderNumber || o.id,
+          consignmentId: trackId,
+          courierTrackingUrl:
+            o.courierTrackingUrl ||
+            (trackId
+              ? `https://merchant.pathao.com/tracking?consignment_id=${trackId}`
+              : undefined),
+        };
+      });
+      setOrders(normalized);
+      safeStorageSet(STORAGE_KEYS.ORDERS, JSON.stringify(normalized));
     } catch {
       // Graceful fallback to cached state
     } finally {
@@ -850,7 +865,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
                 ...(saved?.supplierSettlementStatus ? { supplierSettlementStatus: saved.supplierSettlementStatus } : {}),
                 ...(saved?.resellerProfitBdt !== undefined && saved?.resellerProfitBdt !== null ? { resellerProfitBdt: Number(saved.resellerProfitBdt) } : {}),
                 agentNotes: notes ? `${o.agentNotes ? o.agentNotes + ' | ' : ''}${notes}` : o.agentNotes,
-                updatedAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) + ' BST',
+                updatedAt: new Date().toISOString(),
               }
             : o
         );
@@ -909,7 +924,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
                 resellerProfitBdt: Number(data?.resellerProfitBdt ?? 0),
                 supplierSettlementStatus: data?.supplierSettlementStatus || 'PENDING',
                 ...(cleanTrack ? { consignmentId: cleanTrack, courierTrackingUrl: trackingUrl } : {}),
-                updatedAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) + ' BST',
+                updatedAt: new Date().toISOString(),
               }
             : o
         );
@@ -1000,7 +1015,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
                 ...(o.fulfillmentChannel === 'RESELLER'
                   ? { supplierSettlementStatus: 'RTO_LOSS' as const, resellerProfitBdt: 0 }
                   : {}),
-                updatedAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) + ' BST',
+                updatedAt: new Date().toISOString(),
               }
             : o
         );
@@ -1064,7 +1079,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
               ...o,
               codVerification: status,
               agentNotes: notes ? `${o.agentNotes ? o.agentNotes + ' | ' : ''}${notes}` : o.agentNotes,
-              updatedAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) + ' BST',
+              updatedAt: new Date().toISOString(),
             }
           : o
       );
@@ -1153,7 +1168,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
               consignmentId: finalConsignmentId,
               status: 'SHIPPED' as OrderStatus,
               courierTrackingUrl: trackingUrl,
-              updatedAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) + ' BST',
+              updatedAt: new Date().toISOString(),
             }
           : o
       );
@@ -1210,8 +1225,8 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
       source: data.source || 'Facebook Messenger',
       advancePaid: data.advancePaid || 0,
       agentNotes: data.agentNotes || `Manual order booked via ${data.source || 'Facebook Messenger'}`,
-      createdAt: now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) + ' BST',
-      updatedAt: now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) + ' BST',
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
     };
 
     setOrders((prev) => {
@@ -1310,8 +1325,8 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
       parentOrderId: data.sourceOrderId,
       isReplacement: true,
       defectReason: data.defectReason,
-      createdAt: now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) + ' BST',
-      updatedAt: now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) + ' BST',
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
     };
 
     setOrders((prev) => {

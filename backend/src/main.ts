@@ -59,7 +59,7 @@ async function bootstrap() {
     }),
   );
 
-  // CORS Configuration (strict allowlist from CORS_ORIGIN env, allowing non-browser webhooks/health probes with no Origin header)
+  // CORS Configuration (strict allowlist from CORS_ORIGIN env)
   const allowedOrigins = corsOrigin
     .split(',')
     .map((o) => o.trim().replace(/\/+$/, ''))
@@ -77,7 +77,7 @@ async function bootstrap() {
           if (allowedOrigins.includes(normalized)) {
             return callback(null, true);
           }
-          return callback(new Error(`CORS origin blocked: ${origin}`), false);
+          return callback(null, false);
         },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],

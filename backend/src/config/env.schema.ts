@@ -24,10 +24,10 @@ export const envSchema = z.object({
   REDIS_TLS: z.string().optional().default('false'),
 
   // Cloudinary Media CDN & Asset Storage
-  CLOUDINARY_CLOUD_NAME: z.string().optional().default('uoh4c2xb'),
-  CLOUDINARY_API_KEY: z.string().optional().default('529213915192717'),
-  CLOUDINARY_API_SECRET: z.string().optional().default('y4p0_vLRq-j89fp-fHjBrQC_gaA'),
-  CLOUDINARY_URL: z.string().optional().default('cloudinary://529213915192717:y4p0_vLRq-j89fp-fHjBrQC_gaA@uoh4c2xb'),
+  CLOUDINARY_CLOUD_NAME: z.string().optional().default(''),
+  CLOUDINARY_API_KEY: z.string().optional().default(''),
+  CLOUDINARY_API_SECRET: z.string().optional().default(''),
+  CLOUDINARY_URL: z.string().optional().default(''),
 
   // SEYVEN Application Authentication Tokens (Independent Secrets)
   SEYVEN_JWT_ACCESS_TOKEN_SECRET: z.string().min(16).default('seyven_ultra_secure_jwt_access_secret_key_2026'),

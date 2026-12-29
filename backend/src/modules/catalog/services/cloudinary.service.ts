@@ -9,24 +9,21 @@ export class CloudinaryService {
   private readonly logger = new Logger(CloudinaryService.name);
 
   constructor(private readonly configService: ConfigService) {
-    const cloudName =
-      this.configService.get<string>('CLOUDINARY_CLOUD_NAME') || 'uoh4c2xb';
-    const apiKey =
-      this.configService.get<string>('CLOUDINARY_API_KEY') || '529213915192717';
-    const apiSecret =
-      this.configService.get<string>('CLOUDINARY_API_SECRET') ||
-      'y4p0_vLRq-j89fp-fHjBrQC_gaA';
+    const cloudName = this.configService.get<string>('CLOUDINARY_CLOUD_NAME') || '';
+    const apiKey = this.configService.get<string>('CLOUDINARY_API_KEY') || '';
+    const apiSecret = this.configService.get<string>('CLOUDINARY_API_SECRET') || '';
 
-    cloudinary.config({
-      cloud_name: cloudName,
-      api_key: apiKey,
-      api_secret: apiSecret,
-      secure: true,
-    });
-
-    this.logger.log(
-      `[Cloudinary] Configured client for Cloud: ${cloudName} (CDN ready)`,
-    );
+    if (cloudName && apiKey && apiSecret) {
+      cloudinary.config({
+        cloud_name: cloudName,
+        api_key: apiKey,
+        api_secret: apiSecret,
+        secure: true,
+      });
+      this.logger.log(`[Cloudinary] Configured client for Cloud: ${cloudName} (CDN ready)`);
+    } else {
+      this.logger.warn('[Cloudinary] Missing CLOUDINARY_* env credentials; image uploads disabled.');
+    }
   }
 
   /**

@@ -12,7 +12,10 @@ export class PreviewTokenService {
   private readonly secret: string;
 
   constructor(private readonly configService: ConfigService) {
-    this.secret = this.configService.get<string>('PREVIEW_TOKEN_SECRET', 'seyven_preview_token_secret_2026');
+    this.secret =
+      this.configService.get<string>('SEYVEN_PREVIEW_TOKEN_SECRET') ||
+      this.configService.get<string>('PREVIEW_TOKEN_SECRET') ||
+      'seyven_preview_token_secret_2026';
   }
 
   /**

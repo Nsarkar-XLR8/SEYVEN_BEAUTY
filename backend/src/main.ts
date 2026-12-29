@@ -12,9 +12,7 @@ import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
 import { CustomValidationPipe } from './common/pipes/validation.pipe';
 
 // Initialize Sentry Observability & Logging
-const sentryDsn =
-  process.env.SENTRY_DSN ||
-  'https://cc0feac5a15669bf562b27bae1830872@o4512275691929600.ingest.de.sentry.io/4512275710083152';
+const sentryDsn = process.env.SENTRY_DSN || '';
 
 if (sentryDsn) {
   Sentry.init({
@@ -61,9 +59,26 @@ async function bootstrap() {
     }),
   );
 
-  // CORS Configuration
+  // CORS Configuration (strict allowlist from CORS_ORIGIN env, allowing non-browser webhooks/health probes with no Origin header)
+  const allowedOrigins = corsOrigin
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  const allowAllOrigins = allowedOrigins.length === 0 || allowedOrigins.includes('*');
+
   app.enableCors({
-    origin: true,
+    origin: allowAllOrigins
+      ? true
+      : (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
+          if (!origin) {
+            return callback(null, true);
+          }
+          const normalized = origin.trim().replace(/\/+$/, '');
+          if (allowedOrigins.includes(normalized)) {
+            return callback(null, true);
+          }
+          return callback(new Error(`CORS origin blocked: ${origin}`), false);
+        },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'x-correlation-id', 'x-idempotency-key'],

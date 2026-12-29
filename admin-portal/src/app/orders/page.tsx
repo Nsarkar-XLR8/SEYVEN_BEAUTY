@@ -453,6 +453,8 @@ export default function AdminOrdersDeskPage() {
         </div>
       </div>
 
+      {viewMode === 'list' && (
+      <>
       {/* Filter Tabs */}
       <div className="flex items-center space-x-2 overflow-x-auto pb-2 border-b border-[#E6DFD5] text-xs font-mono">
         {statusTabs.map((tab) => (
@@ -494,9 +496,12 @@ export default function AdminOrdersDeskPage() {
         />
       </div>
 
+      </>
+      )}
+
       {/* Monthly Calendar View — always shows both Delivered & Returned together */}
       {viewMode === 'calendar' && (
-        <OrdersCalendar orders={calendarOrders} onSelectOrder={setSelectedOrder} />
+        <OrdersCalendar orders={calendarOrders} onSelectOrder={setSelectedOrder} variant="page" />
       )}
 
       {viewMode === 'list' && (

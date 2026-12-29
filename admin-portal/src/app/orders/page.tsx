@@ -33,6 +33,7 @@ import {
   Copy,
   CalendarDays,
   List,
+  ChevronDown,
 } from 'lucide-react';
 import { useAdmin } from '@/context/admin-context';
 import { AdminOrder, OrderStatus, CODVerificationStatus } from '@/types/admin';
@@ -45,7 +46,7 @@ export default function AdminOrdersDeskPage() {
   const { orders, updateOrderStatus, saveResellerDispatch, updateOrderReturn, updateCODVerification, assignCourier, deleteOrder, refreshOrders, isSyncingOrders } = useAdmin();
 
   const [selectedStatus, setSelectedStatus] = useState<string>('ALL');
-  const [viewMode, setViewMode] = useState<'calendar' | 'list'>('calendar');
+  const [viewMode, setViewMode] = useState<'calendar' | 'list'>('list');
   const [fulfillmentFilter, setFulfillmentFilter] = useState<'ALL' | 'IN_HOUSE' | 'RESELLER'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedOrder, setSelectedOrder] = useState<AdminOrder | null>(null);
@@ -432,26 +433,23 @@ export default function AdminOrdersDeskPage() {
           ))}
         </div>
 
-        {/* View Toggle */}
-        <div className="inline-flex items-center p-1 bg-white border border-[#E6DFD5] rounded-lg text-[11px] font-mono self-start">
-          {([
-            { id: 'calendar', label: 'Calendar', Icon: CalendarDays },
-            { id: 'list', label: 'List', Icon: List },
-          ] as const).map(({ id, label, Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setViewMode(id)}
-              className={`px-3 py-1.5 rounded-md transition-colors cursor-pointer flex items-center gap-1.5 ${
-                viewMode === id
-                  ? 'bg-[#1C1917] text-[#C7A97B] font-bold'
-                  : 'text-[#1C1917]/70 hover:text-[#1C1917]'
-              }`}
-            >
-              <Icon className="w-3.5 h-3.5" />
-              {label}
-            </button>
-          ))}
+        {/* View Switcher (dropdown) */}
+        <div className="relative self-start">
+          <select
+            aria-label="Select view"
+            value={viewMode}
+            onChange={(e) => setViewMode(e.target.value as 'calendar' | 'list')}
+            className="appearance-none pl-9 pr-8 py-2 bg-white border border-[#E6DFD5] rounded-lg text-[11px] font-mono text-[#1C1917] focus:border-[#C7A97B] focus:outline-none cursor-pointer"
+          >
+            <option value="list">List View</option>
+            <option value="calendar">Calendar View</option>
+          </select>
+          {viewMode === 'calendar' ? (
+            <CalendarDays className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[#C7A97B] pointer-events-none" />
+          ) : (
+            <List className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[#C7A97B] pointer-events-none" />
+          )}
+          <ChevronDown className="w-3.5 h-3.5 absolute right-2.5 top-1/2 -translate-y-1/2 text-[#1C1917]/50 pointer-events-none" />
         </div>
       </div>
 

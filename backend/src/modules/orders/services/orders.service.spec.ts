@@ -268,6 +268,83 @@ describe('OrdersService', () => {
         }),
       );
     });
+
+    it('should allow staff manual BOOKED -> DELIVERED override via atomic SHIPPED intermediate hops with audit logs', async () => {
+      prisma.order.findUnique.mockResolvedValue({
+        ...mockOrder,
+        status: OrderStatus.BOOKED,
+        courierProvider: null,
+      });
+      prisma.order.update
+        .mockResolvedValueOnce({ ...mockOrder, status: OrderStatus.SHIPPED })
+        .mockResolvedValueOnce({ ...mockOrder, status: OrderStatus.DELIVERED, courierProvider: 'PATHAO' });
+
+      const res = await service.updateOrderStatus(
+        'ord-uuid-1',
+        {
+          status: OrderStatus.DELIVERED,
+          trackingCode: 'DS281226MANUAL',
+          courierProvider: 'PATHAO',
+          notes: 'Delivered by Pathao Courier (COD settlement pending).',
+        },
+        'staff-1',
+      );
+
+      expect(res.status).toBe(OrderStatus.DELIVERED);
+      expect(prisma.order.update).toHaveBeenCalledTimes(2);
+      expect(prisma.order.update.mock.calls[0][0].data).toEqual(
+        expect.objectContaining({
+          status: OrderStatus.SHIPPED,
+          trackingCode: 'DS281226MANUAL',
+          courierBookingId: 'DS281226MANUAL',
+          courierProvider: 'PATHAO',
+        }),
+      );
+      expect(prisma.order.update.mock.calls[1][0].data.status).toBe(OrderStatus.DELIVERED);
+      expect(prisma.orderAuditLog.create).toHaveBeenCalledTimes(2);
+      expect(prisma.orderAuditLog.create.mock.calls[0][0].data).toEqual(
+        expect.objectContaining({ previousStatus: OrderStatus.BOOKED, newStatus: OrderStatus.SHIPPED }),
+      );
+      expect(prisma.orderAuditLog.create.mock.calls[1][0].data).toEqual(
+        expect.objectContaining({ previousStatus: OrderStatus.SHIPPED, newStatus: OrderStatus.DELIVERED }),
+      );
+
+      // Global OrderStateMachine rule remains unchanged (other callers are still restricted)
+      const { OrderStateMachine } = require('../state-machine/order-state-machine');
+      expect(OrderStateMachine.canTransition(OrderStatus.BOOKED, OrderStatus.DELIVERED)).toBe(false);
+    });
+
+    it('should persist manual trackingCode and courierProvider even when status is already SHIPPED', async () => {
+      prisma.order.findUnique.mockResolvedValue({
+        ...mockOrder,
+        status: OrderStatus.SHIPPED,
+        courierProvider: null,
+        courierBookingId: null,
+      });
+      prisma.order.update.mockResolvedValue({
+        ...mockOrder,
+        status: OrderStatus.SHIPPED,
+        trackingCode: 'DS99CUSTOM1',
+        courierProvider: 'PATHAO',
+      });
+
+      const res = await service.updateOrderStatus('ord-uuid-1', {
+        status: OrderStatus.SHIPPED,
+        trackingCode: 'DS99CUSTOM1',
+        courierProvider: 'pathao',
+      });
+
+      expect(prisma.order.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: OrderStatus.SHIPPED,
+            trackingCode: 'DS99CUSTOM1',
+            courierProvider: 'PATHAO',
+          }),
+        }),
+      );
+      expect(res.trackingCode).toBe('DS99CUSTOM1');
+    });
   });
 
   describe('logCallVerification', () => {

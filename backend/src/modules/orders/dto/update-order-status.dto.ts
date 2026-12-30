@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { IsEnum, IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
 import { OrderStatus } from '@prisma/client';
 
 export class UpdateOrderStatusDto {
@@ -43,4 +43,13 @@ export class UpdateOrderStatusDto {
   @IsOptional()
   @IsString()
   courierBookingId?: string;
+
+  @ApiPropertyOptional({
+    description: 'Courier provider tag for manual tracking assignment (PATHAO / STEADFAST)',
+    example: 'PATHAO',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(30)
+  courierProvider?: string;
 }

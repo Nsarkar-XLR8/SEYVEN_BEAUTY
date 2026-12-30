@@ -659,36 +659,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
 
     initAuthAndData();
 
-    const syncPathaoOrders = async () => {
-    try {
-      const res = await adminFetch(`${API_BASE_URL}/courier/pathao/sync`, { method: 'POST' }, handleUnauthorized);
-      const data = await res.json();
-      if (!res.ok) {
-        return { success: false, message: data?.message || 'Pathao sync failed' };
-      }
-      await refreshOrders();
-      return {
-        success: true,
-        scanned: data.scanned || 0,
-        updatedCount: data.updatedCount || 0,
-        settledCount: data.settledCount || 0,
-      };
-    } catch (err: any) {
-      return { success: false, message: err?.message || 'Network error syncing Pathao' };
-    }
-  };
-
-  const checkPathaoHealth = async () => {
-    try {
-      const res = await adminFetch(`${API_BASE_URL}/courier/pathao/health`, {}, handleUnauthorized);
-      if (!res.ok) return { connected: false, error: `HTTP ${res.status}` };
-      return await res.json();
-    } catch (err: any) {
-      return { connected: false, error: err?.message || 'Unreachable' };
-    }
-  };
-
-  return () => {
+    return () => {
       if (orderPollInterval) clearInterval(orderPollInterval);
     };
   }, [logout]);
@@ -738,36 +709,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
       }
     }, 15000);
 
-    const syncPathaoOrders = async () => {
-    try {
-      const res = await adminFetch(`${API_BASE_URL}/courier/pathao/sync`, { method: 'POST' }, handleUnauthorized);
-      const data = await res.json();
-      if (!res.ok) {
-        return { success: false, message: data?.message || 'Pathao sync failed' };
-      }
-      await refreshOrders();
-      return {
-        success: true,
-        scanned: data.scanned || 0,
-        updatedCount: data.updatedCount || 0,
-        settledCount: data.settledCount || 0,
-      };
-    } catch (err: any) {
-      return { success: false, message: err?.message || 'Network error syncing Pathao' };
-    }
-  };
-
-  const checkPathaoHealth = async () => {
-    try {
-      const res = await adminFetch(`${API_BASE_URL}/courier/pathao/health`, {}, handleUnauthorized);
-      if (!res.ok) return { connected: false, error: `HTTP ${res.status}` };
-      return await res.json();
-    } catch (err: any) {
-      return { connected: false, error: err?.message || 'Unreachable' };
-    }
-  };
-
-  return () => {
+    return () => {
       events.forEach((evt) => window.removeEventListener(evt, recordActivity));
       clearInterval(watchdogInterval);
     };
@@ -921,6 +863,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
           status: nextStatus,
           notes,
           ...(trackingCode ? { trackingCode, courierBookingId: trackingCode } : {}),
+          ...(courier ? { courierProvider: courier.toUpperCase() } : {}),
         }),
       }, handleUnauthorized);
 
@@ -937,9 +880,17 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
           o.id === orderId
             ? {
                 ...o,
-                status: nextStatus,
-                ...(trackingCode ? { consignmentId: trackingCode, courierTrackingUrl: trackingUrl } : {}),
+                status: saved?.status || nextStatus,
+                ...((trackingCode || saved?.trackingCode) ? {
+                  consignmentId: saved?.trackingCode || trackingCode,
+                  courierTrackingUrl: trackingUrl,
+                } : {}),
+                ...(courier || saved?.courierProvider
+                  ? { courierProvider: saved?.courierProvider || courier?.toUpperCase() }
+                  : {}),
                 ...(courier ? { courier } : {}),
+                ...(saved?.courierPaymentStatus !== undefined && saved?.courierPaymentStatus !== null ? { courierPaymentStatus: saved.courierPaymentStatus } : {}),
+                ...(saved?.courierInvoiceId ? { courierInvoiceId: saved.courierInvoiceId } : {}),
                 ...(saved?.supplierSettlementStatus ? { supplierSettlementStatus: saved.supplierSettlementStatus } : {}),
                 ...(saved?.resellerProfitBdt !== undefined && saved?.resellerProfitBdt !== null ? { resellerProfitBdt: Number(saved.resellerProfitBdt) } : {}),
                 agentNotes: notes ? `${o.agentNotes ? o.agentNotes + ' | ' : ''}${notes}` : o.agentNotes,
@@ -1230,15 +1181,33 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
     }
 
     try {
-      await adminFetch(`${apiUrl}/admin/orders/${orderId}/status`, {
+      const patchRes = await adminFetch(`${apiUrl}/admin/orders/${orderId}/status`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ status: 'SHIPPED', trackingCode: finalConsignmentId }),
+        body: JSON.stringify({
+          status: 'SHIPPED',
+          trackingCode: finalConsignmentId,
+          courierProvider: courier.toUpperCase(),
+        }),
       }, handleUnauthorized);
-    } catch {
-      // Non-blocking: order remains BOOKED with consignmentId in DB
+
+      if (!patchRes.ok) {
+        const errData = await patchRes.json().catch(() => null);
+        const rawMsg = errData?.message || `Backend rejected status update (HTTP ${patchRes.status})`;
+        return {
+          success: false,
+          consignmentId: finalConsignmentId,
+          message: Array.isArray(rawMsg) ? rawMsg.join(', ') : String(rawMsg),
+        };
+      }
+    } catch (err: any) {
+      return {
+        success: false,
+        consignmentId: finalConsignmentId,
+        message: err?.message || 'Network error while saving consignment to order.',
+      };
     }
 
     setOrders((prev) => {

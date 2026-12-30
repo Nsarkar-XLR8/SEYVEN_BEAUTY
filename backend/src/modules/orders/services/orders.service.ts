@@ -593,7 +593,13 @@ export class OrdersService {
 
       if (order) {
         // 1. Idempotency Check (Allow tracking code updates even if status matches)
-        if (order.status === dto.status && !dto.trackingCode && !dto.courierBookingId && !dto.notes) {
+        if (
+          order.status === dto.status &&
+          !dto.trackingCode &&
+          !dto.courierBookingId &&
+          !dto.notes &&
+          !dto.courierProvider
+        ) {
           this.logger.debug(`[Order ${order.orderNumber}] Status is already '${dto.status}'. No-op.`);
           return {
             ...order,
@@ -602,71 +608,104 @@ export class OrdersService {
         }
 
         // 2. Validate Monotonic Forward Transition Guard if status is transitioning
+        // Staff manual override escape hatch: explicit BOOKED -> DELIVERED is executed as two valid
+        // OrderStateMachine steps (BOOKED -> SHIPPED -> DELIVERED) atomically so admin manual edits never fail 400.
+        const statusPath: OrderStatus[] = [];
         if (order.status !== dto.status) {
-          OrderStateMachine.validateTransition(order.status, dto.status);
+          if (order.status === OrderStatus.BOOKED && dto.status === OrderStatus.DELIVERED) {
+            for (const hop of [OrderStatus.SHIPPED, OrderStatus.DELIVERED]) {
+              const prev = statusPath.length > 0 ? statusPath[statusPath.length - 1] : order.status;
+              OrderStateMachine.validateTransition(prev, hop);
+              statusPath.push(hop);
+            }
+          } else {
+            OrderStateMachine.validateTransition(order.status, dto.status);
+            statusPath.push(dto.status);
+          }
         }
 
         // 3. Commit Transition or Tracking Code update in DB Transaction
+        const steps: OrderStatus[] = statusPath.length > 0 ? statusPath : [order.status];
         return await this.prisma.$transaction(async (tx) => {
-          const updateData: Prisma.OrderUpdateInput = {
-            status: dto.status,
-          };
+          let lastUpdatedOrder: any = order;
+          let previousStatusForStep: OrderStatus = order.status;
 
-          if (dto.trackingCode) {
-            updateData.trackingCode = dto.trackingCode;
-            if (!dto.courierBookingId && !order.courierBookingId) {
-              updateData.courierBookingId = dto.trackingCode;
+          for (let i = 0; i < steps.length; i++) {
+            const hopStatus = steps[i];
+            const isFinalStep = i === steps.length - 1;
+            const updateData: Prisma.OrderUpdateInput = {
+              status: hopStatus,
+            };
+
+            if (i === 0) {
+              if (dto.trackingCode) {
+                updateData.trackingCode = dto.trackingCode;
+                if (!dto.courierBookingId && !order.courierBookingId) {
+                  updateData.courierBookingId = dto.trackingCode;
+                }
+              }
+              if (dto.courierBookingId) {
+                updateData.courierBookingId = dto.courierBookingId;
+              }
+              if (dto.courierProvider) {
+                updateData.courierProvider = dto.courierProvider.trim().toUpperCase();
+              }
             }
-          }
-          if (dto.courierBookingId) {
-            updateData.courierBookingId = dto.courierBookingId;
-          }
 
-          if (dto.status === OrderStatus.RETURNED) {
-            updateData.returnReceiptStatus = (order as any).returnReceiptStatus || 'NOT_RECEIVED';
-            if (!(order as any).returnedAt) {
-              updateData.returnedAt = new Date();
+            if (hopStatus === OrderStatus.RETURNED) {
+              updateData.returnReceiptStatus = (order as any).returnReceiptStatus || 'NOT_RECEIVED';
+              if (!(order as any).returnedAt) {
+                updateData.returnedAt = new Date();
+              }
+              if (dto.reason || dto.notes) {
+                updateData.returnReason = dto.reason || dto.notes;
+              }
             }
-            if (dto.reason || dto.notes) {
-              updateData.returnReason = dto.reason || dto.notes;
+
+            if (order.fulfillmentChannel === 'RESELLER') {
+              if (hopStatus === OrderStatus.DELIVERED && order.supplierSettlementStatus !== 'SETTLED') {
+                updateData.supplierSettlementStatus = 'RECEIVABLE';
+              } else if (hopStatus === OrderStatus.RETURNED || hopStatus === OrderStatus.CANCELLED) {
+                updateData.supplierSettlementStatus = 'RTO_LOSS';
+                updateData.resellerProfitBdt = 0;
+              }
             }
-          }
 
-          if (order.fulfillmentChannel === 'RESELLER') {
-            if (dto.status === OrderStatus.DELIVERED && order.supplierSettlementStatus !== 'SETTLED') {
-              updateData.supplierSettlementStatus = 'RECEIVABLE';
-            } else if (dto.status === OrderStatus.RETURNED || dto.status === OrderStatus.CANCELLED) {
-              updateData.supplierSettlementStatus = 'RTO_LOSS';
-              updateData.resellerProfitBdt = 0;
-            }
-          }
+            const updatedOrder = await tx.order.update({
+              where: { id: order.id },
+              data: updateData,
+            });
 
-          const updatedOrder = await tx.order.update({
-            where: { id: order.id },
-            data: updateData,
-          });
-
-          // Record Immutable Audit Log
-          await tx.orderAuditLog.create({
-            data: {
-              id: uuidv4(),
-              orderId: order.id,
-              staffUserId: staffUserId || null,
-              action: 'STATUS_CHANGE',
-              previousStatus: order.status,
-              newStatus: dto.status,
-              reason: dto.reason || dto.notes || `Status transitioned to ${dto.status}`,
-              metadata: {
-                trackingCode: dto.trackingCode || null,
-                courierBookingId: dto.courierBookingId || null,
-                notes: dto.notes || null,
+            // Record Immutable Audit Log
+            await tx.orderAuditLog.create({
+              data: {
+                id: uuidv4(),
+                orderId: order.id,
+                staffUserId: staffUserId || null,
+                action: 'STATUS_CHANGE',
+                previousStatus: previousStatusForStep,
+                newStatus: hopStatus,
+                reason:
+                  !isFinalStep && statusPath.length > 1
+                    ? `${dto.reason || dto.notes || 'Manual status update'} (forward step via ${hopStatus})`
+                    : dto.reason || dto.notes || `Status transitioned to ${hopStatus}`,
+                metadata: {
+                  trackingCode: dto.trackingCode || null,
+                  courierBookingId: dto.courierBookingId || null,
+                  courierProvider: dto.courierProvider ? dto.courierProvider.trim().toUpperCase() : null,
+                  notes: dto.notes || null,
+                  ...(statusPath.length > 1 ? { manualForwardCatchUp: statusPath } : {}),
+                },
               },
-            },
-          });
+            });
+
+            previousStatusForStep = hopStatus;
+            lastUpdatedOrder = updatedOrder;
+          }
 
           return {
-            ...updatedOrder,
-            allowedNextStatuses: OrderStateMachine.getAllowedNextStates(updatedOrder.status),
+            ...lastUpdatedOrder,
+            allowedNextStatuses: OrderStateMachine.getAllowedNextStates(lastUpdatedOrder.status),
           };
         });
       }

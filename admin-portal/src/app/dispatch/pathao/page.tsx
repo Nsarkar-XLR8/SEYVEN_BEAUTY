@@ -140,8 +140,8 @@ export default function PathaoOperationsDeskPage() {
 
   const handleMarkDelivered = async (order: AdminOrder) => {
     if (markingDeliveredId) return;
-    if (order.status !== 'SHIPPED') {
-      showToast(`⚠️ Order ${order.id} must be SHIPPED before marking DELIVERED (current: ${order.status}).`);
+    if ((order.status as string) !== 'SHIPPED' && (order.status as string) !== 'BOOKED') {
+      showToast(`⚠️ Only active consignments can be marked DELIVERED (current: ${order.status}).`);
       return;
     }
     setMarkingDeliveredId(order.id);
@@ -699,27 +699,22 @@ export default function PathaoOperationsDeskPage() {
                         <ExternalLink className="w-3 h-3" />
                       </a>
 
-                      {order.status === 'SHIPPED' ? (
-                        <button
-                          type="button"
-                          disabled={markingDeliveredId === order.id}
-                          onClick={() => handleMarkDelivered(order)}
-                          className="h-9 px-3.5 flex-1 lg:flex-none justify-center rounded-xl bg-emerald-900 hover:bg-emerald-800 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                          <span className="whitespace-nowrap">
-                            {markingDeliveredId === order.id ? 'Updating...' : 'Mark Delivered'}
-                          </span>
-                        </button>
-                      ) : (
-                        <span
-                          title="Consignment booked with Pathao — becomes deliverable after pickup/in-transit"
-                          className="h-9 px-3 flex-1 lg:flex-none justify-center rounded-xl border border-[#E6DFD5] bg-[#FAF8F4] text-[#1C1917]/60 text-[11px] font-mono font-medium inline-flex items-center gap-1.5"
-                        >
-                          <span className="w-1.5 h-1.5 rounded-full bg-[#C7A97B]" />
-                          <span className="whitespace-nowrap">Pickup Pending</span>
+                      <button
+                        type="button"
+                        disabled={markingDeliveredId === order.id}
+                        title={
+                          (order.status as string) === 'BOOKED'
+                            ? 'Manual override: mark as delivered directly (updates status safely)'
+                            : 'Mark consignment as delivered'
+                        }
+                        onClick={() => handleMarkDelivered(order)}
+                        className="h-9 px-3.5 flex-1 lg:flex-none justify-center rounded-xl bg-emerald-900 hover:bg-emerald-800 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        <span className="whitespace-nowrap">
+                          {markingDeliveredId === order.id ? 'Updating...' : 'Mark Delivered'}
                         </span>
-                      )}
+                      </button>
                     </div>
                   </div>
                 </div>

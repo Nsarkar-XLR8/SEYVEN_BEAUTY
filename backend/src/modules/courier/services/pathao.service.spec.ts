@@ -416,8 +416,9 @@ describe('PathaoService', () => {
       expect(first.idempotent).toBeUndefined();
       expect(second.idempotent).toBeUndefined();
       expect(second.acknowledged).toBe(true);
-      // Status remains SHIPPED (On Hold must not mutate fulfillment status)
-      expect(prisma.order.update).not.toHaveBeenCalled();
+      // Status remains SHIPPED (On Hold must not mutate fulfillment status; only safe metadata like courierProvider)
+      const statusMutated = prisma.order.update.mock.calls.some((c: any[]) => c[0]?.data?.status !== undefined);
+      expect(statusMutated).toBe(false);
       // Both hold attempts logged to audit trail with distinct idempotency keys
       expect(prisma.orderAuditLog.create).toHaveBeenCalledTimes(2);
       const keys = redisService.set.mock.calls.map((c: any[]) => c[0]);
@@ -495,6 +496,53 @@ describe('PathaoService', () => {
       expect(lastUpdate.data.courierDeliveryFeeBdt).toBe(110);
       expect(lastUpdate.data.courierCodFeeBdt).toBe(7.7);
       expect(prisma.orderAuditLog.create).toHaveBeenCalled();
+    });
+
+    it('should include trackingCode-only manual orders in sync query and sync them via trackingCode', async () => {
+      const manualOrder = {
+        ...mockOrder,
+        status: OrderStatus.SHIPPED,
+        courierProvider: null,
+        courierBookingId: null,
+        trackingCode: 'DS141226WMP4MR',
+        courierPaymentStatus: null,
+        courierInvoiceId: null,
+        courierDeliveryFeeBdt: null,
+        courierCodFeeBdt: null,
+        paymentStatus: 'PENDING',
+      };
+      prisma.order.findMany = jest.fn().mockResolvedValue([manualOrder]);
+      pathaoApiClient.getOrderInfo = jest.fn().mockResolvedValue({
+        data: { order_status: 'In Transit', payment_status: 'unpaid', invoice_id: null },
+      });
+      pathaoApiClient.getTrackingStatus.mockResolvedValue({
+        type: 'success',
+        data: { delivery_fee: 100, cod_fee: 7 },
+      });
+
+      const result = await service.syncActiveConsignments(10);
+
+      const findManyArgs = (prisma.order.findMany as jest.Mock).mock.calls[0][0];
+      const providerOr = findManyArgs.where.OR;
+      const manualBranch = providerOr.find((b: any) => b.courierProvider === null);
+      expect(manualBranch.OR).toEqual(
+        expect.arrayContaining([
+          { courierBookingId: { startsWith: 'D' } },
+          { trackingCode: { startsWith: 'D' } },
+        ]),
+      );
+
+      expect(pathaoApiClient.getOrderInfo).toHaveBeenCalledWith('DS141226WMP4MR');
+      expect(result.success).toBe(true);
+      expect(result.scanned).toBe(1);
+      expect(prisma.order.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            courierProvider: 'PATHAO',
+            courierPaymentStatus: 'UNPAID',
+          }),
+        }),
+      );
     });
   });
 

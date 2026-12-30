@@ -443,7 +443,7 @@ export class PathaoService {
     } else if (normalizedCourierPayment || infoInvoiceId || rawStatus || rawEvent) {
       // Handle COD settlement ('Paid') or hold/failure events ('On Hold', 'delivery_failed', 'pickup_failed', 'pickup_cancel')
       await this.prisma.$transaction(async (tx) => {
-        if (normalizedCourierPayment || infoInvoiceId) {
+        if (normalizedCourierPayment || infoInvoiceId || !order.courierProvider) {
           await tx.order.update({
             where: { id: order.id },
             data: {
@@ -522,7 +522,13 @@ export class PathaoService {
       where: {
         OR: [
           { courierProvider: 'PATHAO' },
-          { courierProvider: null, courierBookingId: { startsWith: 'D' } },
+          {
+            courierProvider: null,
+            OR: [
+              { courierBookingId: { startsWith: 'D' } },
+              { trackingCode: { startsWith: 'D' } },
+            ],
+          },
         ],
         AND: [
           {

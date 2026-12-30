@@ -304,8 +304,12 @@ export class PathaoService {
     const rawEvent = (dto.event || '').toLowerCase().trim();
     const rawStatus = (dto.order_status_slug || dto.order_status || rawEvent || '').toLowerCase().trim();
 
-    // 1. Sliding Window Redis Idempotency Guard (7 Days)
-    const idempotencyKey = `idempotency:pathao:webhook:${dto.consignment_id}:${rawEvent}:${rawStatus}:${dto.payment_status || ''}`;
+    // 1. Short-window Redis deduplication (30 min) keyed by Pathao event updated_at.
+    // Why not 7 days without updated_at? Real delivery cycles repeat 'On Hold' and 'Out for Delivery'
+    // across attempts; a 7-day status-only key silently drops the 2nd/3rd failed attempt.
+    const idempotencyTtlSeconds = 1800;
+    const eventUpdatedAt = (dto.updated_at || '').trim();
+    const idempotencyKey = `idempotency:pathao:webhook:${dto.consignment_id}:${rawEvent}:${rawStatus}:${(dto.payment_status || '').toLowerCase()}:${eventUpdatedAt}`;
     const alreadyProcessed = await this.redisService.get(idempotencyKey);
     if (alreadyProcessed) {
       this.logger.debug(
@@ -342,10 +346,13 @@ export class PathaoService {
 
     // 3. Map Pathao Delivery Status & Settlement Signals
     const targetStatus = this.mapPathaoStatusToDomain(rawStatus, rawEvent);
+    const normalizedStatusToken = this.normalizePathaoToken(dto.order_status || dto.order_status_slug || '');
+    const normalizedEventToken = this.normalizePathaoToken(rawEvent);
     const isPaidEvent =
-      rawStatus === 'paid' ||
-      rawEvent === 'order.paid' ||
-      (dto.payment_status || '').toLowerCase() === 'paid';
+      normalizedStatusToken === 'paid' ||
+      normalizedStatusToken === 'payment_invoice' ||
+      normalizedEventToken === 'paid' ||
+      (dto.payment_status || '').toLowerCase().trim() === 'paid';
 
     // Best-effort enrichment from /orders/:id/info for invoice_id & payment_status on terminal/paid events
     let infoPaymentStatus = dto.payment_status || null;
@@ -365,76 +372,70 @@ export class PathaoService {
     const normalizedCourierPayment =
       (infoPaymentStatus || '').toLowerCase() === 'paid' || isPaidEvent ? 'PAID' : undefined;
 
+    let appliedStatus: OrderStatus = order.status;
+
     if (targetStatus && targetStatus !== order.status) {
-      // Validate Monotonic Forward Transition Guard
-      if (OrderStateMachine.canTransition(order.status, targetStatus)) {
-        await this.prisma.$transaction(async (tx) => {
-          await tx.order.update({
-            where: { id: order.id },
-            data: {
-              status: targetStatus,
-              courierProvider: order.courierProvider || 'PATHAO',
-              ...(normalizedCourierPayment
-                ? {
-                    courierPaymentStatus: normalizedCourierPayment,
-                    paymentStatus: PaymentStatus.PAID,
-                  }
-                : {}),
-              ...(infoInvoiceId ? { courierInvoiceId: infoInvoiceId } : {}),
-              ...(targetStatus === OrderStatus.RETURNED
-                ? {
-                    returnReceiptStatus: order.returnReceiptStatus || 'NOT_RECEIVED',
-                    returnReason: dto.reason || dto.order_status || 'Paid Return / Returned',
-                    returnedAt: (order as any).returnedAt || new Date(),
-                    returnCourierStatus: dto.order_status || 'Return In Transit',
-                  }
-                : {}),
-            },
-          });
+      // Resolve monotonic forward transition (allows valid intermediate catch-up like BOOKED -> SHIPPED -> DELIVERED)
+      const forwardPath = this.findForwardTransitionPath(order.status, targetStatus);
+      if (forwardPath && forwardPath.length > 0) {
+        const finalExtraData: Record<string, any> = {
+          ...(normalizedCourierPayment
+            ? {
+                courierPaymentStatus: normalizedCourierPayment,
+                paymentStatus: PaymentStatus.PAID,
+              }
+            : {}),
+          ...(infoInvoiceId ? { courierInvoiceId: infoInvoiceId } : {}),
+          ...(targetStatus === OrderStatus.RETURNED
+            ? {
+                returnReceiptStatus: order.returnReceiptStatus || 'NOT_RECEIVED',
+                returnReason: dto.reason || dto.order_status || 'Paid Return / Returned',
+                returnedAt: (order as any).returnedAt || new Date(),
+                returnCourierStatus: dto.order_status || 'Return In Transit',
+              }
+            : {}),
+        };
 
-          await tx.orderAuditLog.create({
-            data: {
-              id: uuidv4(),
-              orderId: order.id,
-              action: 'COURIER_WEBHOOK_STATUS_SYNC',
-              previousStatus: order.status,
-              newStatus: targetStatus,
-              reason: `Pathao status synced: '${dto.order_status || rawEvent}'${dto.reason ? ` (${dto.reason})` : ''}`,
-              metadata: {
-                courier: 'PATHAO',
-                consignmentId: dto.consignment_id,
-                event: dto.event || null,
-                rawStatus: dto.order_status || rawStatus,
-                paymentStatus: infoPaymentStatus,
-                invoiceId: infoInvoiceId,
-                collectedAmount: dto.collected_amount || null,
-                reason: dto.reason || null,
-              },
-            },
-          });
-
-          await this.outboxPublisher.publish(
-            {
-              aggregateType: 'Order',
-              aggregateId: order.id,
-              eventType: 'OrderStatusUpdated',
-              payload: {
-                orderId: order.id,
-                orderNumber: order.orderNumber,
-                previousStatus: order.status,
-                newStatus: targetStatus,
-                courier: 'PATHAO',
-                consignmentId: dto.consignment_id,
-              },
-            },
-            tx,
-          );
+        await this.applyCourierForwardStatusPath({
+          orderId: order.id,
+          orderNumber: order.orderNumber,
+          consignmentId: dto.consignment_id,
+          fromStatus: order.status,
+          path: forwardPath,
+          commonData: {
+            courierProvider: order.courierProvider || 'PATHAO',
+          },
+          finalExtraData,
+          action: 'COURIER_WEBHOOK_STATUS_SYNC',
+          reason: `Pathao status synced: '${dto.order_status || rawEvent}'${dto.reason ? ` (${dto.reason})` : ''}`,
+          metadata: {
+            courier: 'PATHAO',
+            consignmentId: dto.consignment_id,
+            event: dto.event || null,
+            rawStatus: dto.order_status || rawStatus,
+            paymentStatus: infoPaymentStatus,
+            invoiceId: infoInvoiceId,
+            collectedAmount: dto.collected_amount || null,
+            reason: dto.reason || null,
+          },
         });
 
+        appliedStatus = targetStatus;
         this.logger.log(
-          `[Pathao Webhook] Order ${order.orderNumber} transitioned from '${order.status}' to '${targetStatus}'`,
+          `[Pathao Webhook] Order ${order.orderNumber} transitioned from '${order.status}' to '${targetStatus}'${forwardPath.length > 1 ? ` (via ${forwardPath.slice(0, -1).join(' -> ')})` : ''}`,
         );
       } else {
+        // Non-status metadata (payment settlement / invoice) is still safe to persist even when status is guarded
+        if (normalizedCourierPayment || infoInvoiceId) {
+          await this.prisma.order.update({
+            where: { id: order.id },
+            data: {
+              courierProvider: order.courierProvider || 'PATHAO',
+              ...(normalizedCourierPayment ? { courierPaymentStatus: normalizedCourierPayment } : {}),
+              ...(infoInvoiceId ? { courierInvoiceId: infoInvoiceId } : {}),
+            },
+          });
+        }
         this.logger.warn(
           `[Pathao Webhook] Monotonic guard prevented invalid status transition from '${order.status}' to '${targetStatus}' for order ${order.orderNumber}.`,
         );
@@ -480,15 +481,15 @@ export class PathaoService {
       });
     }
 
-    // 4. Mark processed in Redis with 7-day TTL
-    await this.redisService.set(idempotencyKey, 'PROCESSED', 604800);
+    // 4. Mark processed in Redis with short dedupe TTL (allows future repeat hold/delivery attempts)
+    await this.redisService.set(idempotencyKey, 'PROCESSED', idempotencyTtlSeconds);
 
     return {
       acknowledged: true,
       consignmentId: dto.consignment_id,
       orderNumber: order.orderNumber,
       previousStatus: order.status,
-      newStatus: targetStatus || order.status,
+      newStatus: appliedStatus,
       paymentStatus: infoPaymentStatus,
       invoiceId: infoInvoiceId,
     };
@@ -571,36 +572,102 @@ export class PathaoService {
           }
         }
 
-        const updateData: Record<string, any> = {
-          courierProvider: 'PATHAO',
-        };
-        if (mappedStatus && mappedStatus !== order.status && OrderStateMachine.canTransition(order.status, mappedStatus)) {
-          updateData.status = mappedStatus;
-          if (mappedStatus === OrderStatus.RETURNED) {
-            updateData.returnReceiptStatus = order.returnReceiptStatus || 'NOT_RECEIVED';
-            updateData.returnedAt = (order as any).returnedAt || new Date();
-            updateData.returnCourierStatus = info.order_status || 'Return In Transit';
+        const forwardPath =
+          mappedStatus && mappedStatus !== order.status
+            ? this.findForwardTransitionPath(order.status, mappedStatus)
+            : null;
+
+        const statusExtraData: Record<string, any> = {};
+        if (forwardPath && forwardPath.length > 0 && mappedStatus === OrderStatus.RETURNED) {
+          statusExtraData.returnReceiptStatus = order.returnReceiptStatus || 'NOT_RECEIVED';
+          statusExtraData.returnedAt = (order as any).returnedAt || new Date();
+          statusExtraData.returnCourierStatus = info.order_status || 'Return In Transit';
+          if (!statusExtraData.returnReason) {
+            statusExtraData.returnReason = info.order_status || 'Returned by courier';
           }
         }
+
+        const metaUpdateData: Record<string, any> = {};
         if (isPaid) {
-          updateData.courierPaymentStatus = 'PAID';
-          updateData.paymentStatus = PaymentStatus.PAID;
-        } else if (info.payment_status) {
-          updateData.courierPaymentStatus = info.payment_status.toUpperCase();
+          metaUpdateData.courierPaymentStatus = 'PAID';
+        } else if (info.payment_status && info.payment_status.toUpperCase() !== (order.courierPaymentStatus || '').toUpperCase()) {
+          metaUpdateData.courierPaymentStatus = info.payment_status.toUpperCase();
         }
-        if (info.invoice_id) {
-          updateData.courierInvoiceId = info.invoice_id;
+        if (info.invoice_id && info.invoice_id !== order.courierInvoiceId) {
+          metaUpdateData.courierInvoiceId = info.invoice_id;
         }
-        if (deliveryFee != null) updateData.courierDeliveryFeeBdt = deliveryFee;
-        if (codFee != null) updateData.courierCodFeeBdt = codFee;
+        if (deliveryFee != null && Number(order.courierDeliveryFeeBdt ?? NaN) !== deliveryFee) {
+          metaUpdateData.courierDeliveryFeeBdt = deliveryFee;
+        }
+        if (codFee != null && Number(order.courierCodFeeBdt ?? NaN) !== codFee) {
+          metaUpdateData.courierCodFeeBdt = codFee;
+        }
 
-        await this.prisma.order.update({
-          where: { id: order.id },
-          data: updateData,
-        });
+        if (forwardPath && forwardPath.length > 0) {
+          // Atomic multi-hop status update + audit logs + outbox events
+          await this.applyCourierForwardStatusPath({
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+            consignmentId,
+            fromStatus: order.status,
+            path: forwardPath,
+            commonData: {
+              courierProvider: 'PATHAO',
+              ...metaUpdateData,
+              ...(isPaid ? { paymentStatus: PaymentStatus.PAID } : {}),
+            },
+            finalExtraData: statusExtraData,
+            action: 'COURIER_SYNC_STATUS_UPDATE',
+            reason: `Pathao bulk sync status: '${info.order_status || rawStatus}'`,
+            metadata: {
+              source: 'PATHAO_SYNC_API',
+              consignmentId,
+              rawStatus: info.order_status || rawStatus,
+              paymentStatus: info.payment_status || null,
+              invoiceId: info.invoice_id || null,
+            },
+          });
+          updatedCount++;
+        } else if (Object.keys(metaUpdateData).length > 0) {
+          // Status unchanged (or monotonic guard blocked change): persist only changed courier metadata
+          await this.prisma.order.update({
+            where: { id: order.id },
+            data: {
+              courierProvider: order.courierProvider || 'PATHAO',
+              ...metaUpdateData,
+              ...(isPaid && order.paymentStatus !== PaymentStatus.PAID ? { paymentStatus: PaymentStatus.PAID } : {}),
+            },
+          });
+          updatedCount++;
+        }
 
-        if (updateData.status) updatedCount++;
         if (isPaid && order.courierPaymentStatus !== 'PAID') settledCount++;
+
+        if (mappedStatus && mappedStatus !== order.status && (!forwardPath || forwardPath.length === 0)) {
+          this.logger.warn(
+            `[Pathao Sync] Monotonic guard prevented status change '${order.status}' -> '${mappedStatus}' for order ${order.orderNumber}.`,
+          );
+        }
+
+        // Surface On Hold / failed delivery attempts found during manual sync in audit log
+        const holdToken = this.normalizePathaoToken(info.order_status || '');
+        if (['on_hold', 'delivery_failed', 'pickup_failed', 'pickup_cancel', 'pickup_cancelled'].includes(holdToken)) {
+          await this.prisma.orderAuditLog.create({
+            data: {
+              id: uuidv4(),
+              orderId: order.id,
+              action: 'COURIER_SYNC_HOLD_EVENT',
+              previousStatus: forwardPath?.length ? (forwardPath[forwardPath.length - 1] || order.status) : order.status,
+              newStatus: forwardPath?.length ? (forwardPath[forwardPath.length - 1] || order.status) : order.status,
+              reason: `Pathao sync reported '${info.order_status || holdToken}' — call center follow-up required`,
+              metadata: {
+                source: 'PATHAO_SYNC_API',
+                consignmentId,
+                paymentStatus: info.payment_status || null,
+              },
+            },
+          });
+        }
       } catch (err: any) {
         errors.push({ orderNumber: order.orderNumber, error: err?.message || 'Sync failed' });
       }
@@ -652,53 +719,209 @@ export class PathaoService {
   }
 
   /**
+   * Normalize Pathao status/event strings: 'In Transit' -> 'in_transit', 'order.partial-delivery' -> 'partial_delivery',
+   * 'Assigned_for_Delivery' -> 'assigned_for_delivery'.
+   */
+  private normalizePathaoToken(value: string): string {
+    return (value || '')
+      .toLowerCase()
+      .trim()
+      .replace(/^order[._-]+/, '')
+      .replace(/[\s_-]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+  }
+
+  /**
    * Map Pathao raw statuses to SEYVEN strict OrderStatus enum
+   * Status field takes precedence; falls back to webhook event name if status is absent/unmapped.
    */
   private mapPathaoStatusToDomain(rawStatus: string, rawEvent = ''): OrderStatus | null {
-    const normalized = rawStatus.toLowerCase().trim();
-    const eventNorm = rawEvent.toLowerCase().trim();
+    const normalized = this.normalizePathaoToken(rawStatus);
+    const eventNorm = this.normalizePathaoToken(rawEvent);
+    return this.mapNormalizedStatusToken(normalized) ?? this.mapNormalizedStatusToken(eventNorm);
+  }
 
-    if (eventNorm === 'order.delivered' || normalized === 'delivered') {
-      return OrderStatus.DELIVERED;
+  private mapNormalizedStatusToken(token: string): OrderStatus | null {
+    if (!token) return null;
+
+    switch (token) {
+      case 'delivered':
+        return OrderStatus.DELIVERED;
+
+      case 'partial_delivered':
+      case 'partially_delivered':
+      case 'partial_delivery':
+      case 'partially_delivery':
+        return OrderStatus.PARTIALLY_DELIVERED;
+
+      case 'returned':
+      case 'return_received':
+      case 'paid_return':
+      case 'returning':
+      case 'return_in_transit':
+      case 'return_id':
+      case 'return':
+        return OrderStatus.RETURNED;
+
+      case 'in_transit':
+      case 'picked':
+      case 'pickup_requested':
+      case 'dispatched':
+      case 'out_for_delivery':
+      case 'assigned_for_delivery':
+      case 'at_the_sorting_hub':
+      case 'received_at_last_mile_hub':
+        return OrderStatus.SHIPPED;
+
+      case 'cancelled':
+        return OrderStatus.CANCELLED;
+
+      case 'pending':
+      case 'accepted':
+      case 'assigned':
+      case 'assigned_for_pickup':
+        return OrderStatus.BOOKED;
+
+      default:
+        // on_hold, delivery_failed, pickup_failed, pickup_cancel, paid, payment_invoice intentionally return null
+        // so they are logged/settled without falsely mutating fulfillment status.
+        return null;
     }
-    if (eventNorm === 'order.partial-delivery' || normalized === 'partial_delivered' || normalized === 'partial-delivered') {
-      return OrderStatus.PARTIALLY_DELIVERED;
+  }
+
+  /**
+   * Finds a valid forward transition sequence [step1, ..., target] using ONLY OrderStateMachine rules.
+   * Never crosses CANCELLED or backward steps, and never transitions out of terminal states.
+   * Returns [] if already at target, or null if no valid monotonic path exists.
+   */
+  private findForwardTransitionPath(
+    currentStatus: OrderStatus,
+    targetStatus: OrderStatus,
+  ): OrderStatus[] | null {
+    if (currentStatus === targetStatus) return [];
+
+    try {
+      OrderStateMachine.validateTransition(currentStatus, targetStatus);
+      return [targetStatus];
+    } catch {
+      // Direct hop not permitted; try valid intermediate steps below.
     }
-    if (
-      eventNorm === 'order.returned' ||
-      normalized === 'returned' ||
-      normalized === 'return_received' ||
-      normalized === 'paid_return' ||
-      normalized === 'paid-return' ||
-      normalized === 'paid return' ||
-      normalized === 'returning' ||
-      normalized === 'return_in_transit' ||
-      normalized === 'return_id' ||
-      normalized === 'return'
-    ) {
-      return OrderStatus.RETURNED;
+
+    if (OrderStateMachine.isTerminal(currentStatus)) return null;
+
+    const blockedIntermediate = new Set<OrderStatus>([
+      OrderStatus.CANCELLED,
+      OrderStatus.UNFULFILLABLE_PAYMENT_CAPTURED,
+    ]);
+
+    const queue: OrderStatus[][] = [[currentStatus]];
+    const visited = new Set<OrderStatus>([currentStatus]);
+
+    while (queue.length > 0) {
+      const path = queue.shift()!;
+      const last = path[path.length - 1];
+      const nextStates = OrderStateMachine.getAllowedNextStates(last);
+
+      for (const next of nextStates) {
+        if (blockedIntermediate.has(next) || visited.has(next)) continue;
+        try {
+          OrderStateMachine.validateTransition(last, next);
+        } catch {
+          continue;
+        }
+        if (next === targetStatus) {
+          return [...path.slice(1), next];
+        }
+        visited.add(next);
+        queue.push([...path, next]);
+      }
     }
-    if (
-      normalized === 'in_transit' ||
-      normalized === 'in-transit' ||
-      normalized === 'picked' ||
-      normalized === 'pickup_requested' ||
-      normalized === 'dispatched' ||
-      normalized === 'out_for_delivery' ||
-      normalized === 'out-for-delivery' ||
-      normalized === 'out for delivery'
-    ) {
-      return OrderStatus.SHIPPED;
-    }
-    if (normalized === 'cancelled') {
-      return OrderStatus.CANCELLED;
-    }
-    if (normalized === 'pending' || normalized === 'accepted' || normalized === 'assigned') {
-      return OrderStatus.BOOKED;
-    }
-    // Note: on_hold, delivery_failed, pickup_failed, pickup_cancel, paid intentionally return null
-    // so they are logged/settled without falsely mutating fulfillment status.
+
     return null;
+  }
+
+  /**
+   * Applies a validated sequence of OrderStatus hops atomically with per-step OrderAuditLog and outbox events.
+   */
+  private async applyCourierForwardStatusPath(params: {
+    orderId: string;
+    orderNumber: string;
+    consignmentId: string;
+    fromStatus: OrderStatus;
+    path: OrderStatus[];
+    commonData: Record<string, any>;
+    finalExtraData: Record<string, any>;
+    action: string;
+    reason: string;
+    metadata: Record<string, any>;
+  }): Promise<void> {
+    const {
+      orderId,
+      orderNumber,
+      consignmentId,
+      fromStatus,
+      path,
+      commonData,
+      finalExtraData,
+      action,
+      reason,
+      metadata,
+    } = params;
+
+    await this.prisma.$transaction(async (tx) => {
+      let previousStatus = fromStatus;
+      for (let i = 0; i < path.length; i++) {
+        const stepStatus = path[i];
+        const isFinal = i === path.length - 1;
+
+        await tx.order.update({
+          where: { id: orderId },
+          data: isFinal
+            ? { ...commonData, ...finalExtraData, status: stepStatus }
+            : { ...commonData, status: stepStatus },
+        });
+
+        await tx.orderAuditLog.create({
+          data: {
+            id: uuidv4(),
+            orderId,
+            action,
+            previousStatus,
+            newStatus: stepStatus,
+            reason: isFinal
+              ? reason
+              : `${reason} [Monotonic intermediary step ${previousStatus} -> ${stepStatus}]`,
+            metadata: {
+              ...metadata,
+              ...(isFinal && path.length > 1
+                ? { forwardPath: [fromStatus, ...path] }
+                : path.length > 1
+                  ? { forwardPath: [fromStatus, ...path], intermediaryStep: true }
+                  : {}),
+            },
+          },
+        });
+
+        await this.outboxPublisher.publish(
+          {
+            aggregateType: 'Order',
+            aggregateId: orderId,
+            eventType: 'OrderStatusUpdated',
+            payload: {
+              orderId,
+              orderNumber,
+              previousStatus,
+              newStatus: stepStatus,
+              courier: 'PATHAO',
+              consignmentId,
+            },
+          },
+          tx,
+        );
+
+        previousStatus = stepStatus;
+      }
+    });
   }
 }
 

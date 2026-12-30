@@ -19,6 +19,7 @@ import {
   Phone,
   PackageCheck,
   Wallet,
+  AlertCircle,
 } from 'lucide-react';
 import { useAdmin } from '@/context/admin-context';
 import { AdminOrder } from '@/types/admin';
@@ -54,6 +55,7 @@ export default function PathaoOperationsDeskPage() {
   const [apiStatus, setApiStatus] = useState<'checking' | 'connected' | 'disconnected'>('checking');
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [markingDeliveredId, setMarkingDeliveredId] = useState<string | null>(null);
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -136,9 +138,29 @@ export default function PathaoOperationsDeskPage() {
     setToastMessage(null);
   };
 
-  const handleMarkDelivered = (order: AdminOrder) => {
-    updateOrderStatus(order.id, 'DELIVERED', 'Delivered by Pathao Courier (COD settlement pending).');
-    showToast(`Order ${order.id} marked as DELIVERED (COD settlement pending).`);
+  const handleMarkDelivered = async (order: AdminOrder) => {
+    if (markingDeliveredId) return;
+    if (order.status !== 'SHIPPED') {
+      showToast(`⚠️ Order ${order.id} must be SHIPPED before marking DELIVERED (current: ${order.status}).`);
+      return;
+    }
+    setMarkingDeliveredId(order.id);
+    try {
+      const res = await updateOrderStatus(
+        order.id,
+        'DELIVERED',
+        'Delivered by Pathao Courier (COD settlement pending).'
+      );
+      if (res.success) {
+        showToast(`Order ${order.id} marked as DELIVERED (COD settlement pending).`);
+      } else {
+        showToast(`⚠️ ${res.message || `Could not mark order ${order.id} as delivered.`}`);
+      }
+    } catch (err) {
+      showToast(`⚠️ ${err instanceof Error ? err.message : 'Failed to update order status. Please try again.'}`);
+    } finally {
+      setMarkingDeliveredId(null);
+    }
   };
 
   const handleRefresh = async () => {
@@ -189,11 +211,23 @@ export default function PathaoOperationsDeskPage() {
       {/* Toast Notification */}
       {toastMessage && (
         <div
-          role="status"
-          className="pathao-toast-enter fixed bottom-5 right-5 left-5 sm:left-auto sm:w-auto sm:max-w-md z-50 rounded-2xl bg-[#1C1917] text-[#F9F6F0] border border-[#C7A97B]/30 shadow-2xl shadow-black/20 px-4 py-3.5 flex items-center gap-3"
+          role={toastMessage.startsWith('⚠️') ? 'alert' : 'status'}
+          className={`pathao-toast-enter fixed bottom-5 right-5 left-5 sm:left-auto sm:w-auto sm:max-w-md z-50 rounded-2xl bg-[#1C1917] text-[#F9F6F0] border shadow-2xl shadow-black/20 px-4 py-3.5 flex items-center gap-3 ${
+            toastMessage.startsWith('⚠️') ? 'border-rose-400/50' : 'border-[#C7A97B]/30'
+          }`}
         >
-          <span className="w-7 h-7 rounded-full bg-[#C7A97B]/15 border border-[#C7A97B]/30 flex items-center justify-center shrink-0">
-            <CheckCircle2 className="w-4 h-4 text-[#C7A97B]" />
+          <span
+            className={`w-7 h-7 rounded-full border flex items-center justify-center shrink-0 ${
+              toastMessage.startsWith('⚠️')
+                ? 'bg-rose-500/15 border-rose-400/30'
+                : 'bg-[#C7A97B]/15 border-[#C7A97B]/30'
+            }`}
+          >
+            {toastMessage.startsWith('⚠️') ? (
+              <AlertCircle className="w-4 h-4 text-rose-300" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-[#C7A97B]" />
+            )}
           </span>
           <span className="text-xs font-medium leading-relaxed flex-1 select-text">
             {toastMessage}
@@ -665,14 +699,27 @@ export default function PathaoOperationsDeskPage() {
                         <ExternalLink className="w-3 h-3" />
                       </a>
 
-                      <button
-                        type="button"
-                        onClick={() => handleMarkDelivered(order)}
-                        className="h-9 px-3.5 flex-1 lg:flex-none justify-center rounded-xl bg-emerald-900 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                        <span className="whitespace-nowrap">Mark Delivered</span>
-                      </button>
+                      {order.status === 'SHIPPED' ? (
+                        <button
+                          type="button"
+                          disabled={markingDeliveredId === order.id}
+                          onClick={() => handleMarkDelivered(order)}
+                          className="h-9 px-3.5 flex-1 lg:flex-none justify-center rounded-xl bg-emerald-900 hover:bg-emerald-800 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span className="whitespace-nowrap">
+                            {markingDeliveredId === order.id ? 'Updating...' : 'Mark Delivered'}
+                          </span>
+                        </button>
+                      ) : (
+                        <span
+                          title="Consignment booked with Pathao — becomes deliverable after pickup/in-transit"
+                          className="h-9 px-3 flex-1 lg:flex-none justify-center rounded-xl border border-[#E6DFD5] bg-[#FAF8F4] text-[#1C1917]/60 text-[11px] font-mono font-medium inline-flex items-center gap-1.5"
+                        >
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#C7A97B]" />
+                          <span className="whitespace-nowrap">Pickup Pending</span>
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>

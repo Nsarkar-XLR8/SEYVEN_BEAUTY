@@ -43,14 +43,38 @@ export interface PathaoTrackingResponse {
     order_status: string;
     order_status_slug: string;
     updated_at: string;
+    delivery_fee?: number;
+    cod_fee?: number;
+    total_fee?: number;
+    payment_status?: string;
+    invoice_id?: string | null;
+    order_amount?: number;
+  };
+}
+
+export interface PathaoOrderInfoResponse {
+  type: string;
+  message: string;
+  code?: number;
+  data: {
+    consignment_id: string;
+    merchant_order_id: string;
+    order_status: string;
+    order_status_slug: string;
+    updated_at: string;
+    invoice_id?: string | null;
+    payment_status?: string | null;
   };
 }
 
 export interface PathaoWebhookPayload {
+  event?: string;
   consignment_id: string;
   merchant_order_id: string;
   order_status: string;
   order_status_slug?: string;
+  payment_status?: string;
+  invoice_id?: string;
   collected_amount?: number;
   reason?: string;
   updated_at?: string;

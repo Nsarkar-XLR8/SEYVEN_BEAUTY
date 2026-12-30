@@ -85,6 +85,14 @@ export class CourierController {
   }
 
   @Get('courier/steadfast/tracking/:consignmentId')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(
+    UserRole.SUPER_ADMIN,
+    UserRole.FULFILLMENT_OPERATOR,
+    UserRole.SUPPORT_AGENT,
+    UserRole.FINANCE_OFFICER,
+  )
+  @ApiBearerAuth('JWT-auth')
   @ApiOperation({
     summary: 'Query live Steadfast consignment delivery status',
     description: 'Fetches real-time dispatch tracking, status, and milestone by consignment ID from Steadfast API.',
@@ -194,23 +202,24 @@ export class CourierController {
 
   @Post('webhooks/courier/pathao')
   @UseGuards(PathaoWebhookGuard)
+  @HttpCode(HttpStatus.ACCEPTED)
   @ApiOperation({
     summary: 'Inbound Pathao Courier webhook listener (Delivery Status Sync)',
     description:
       'Receives and verifies real-time parcel delivery status updates from Pathao. Handles integration challenge (HTTP 202) and monotonically advances order status (SHIPPED, DELIVERED, RETURNED).',
   })
-  @ApiResponse({ status: 200, description: 'Webhook ingested and state synchronized successfully' })
-  @ApiResponse({ status: 202, description: 'Webhook integration verified' })
+  @ApiResponse({ status: 202, description: 'Webhook ingested and state synchronized successfully' })
   async handlePathaoWebhook(
     @Body() dto: any,
     @Res({ passthrough: true }) res: Response,
   ) {
+    const secret = process.env.PATHAO_WEBHOOK_SECRET;
+    if (secret) {
+      res.setHeader('X-Pathao-Merchant-Webhook-Integration-Secret', secret);
+    }
+    res.status(HttpStatus.ACCEPTED);
+
     if (dto?.event === 'webhook_integration') {
-      const secret = process.env.PATHAO_WEBHOOK_SECRET;
-      if (secret) {
-        res.setHeader('X-Pathao-Merchant-Webhook-Integration-Secret', secret);
-      }
-      res.status(HttpStatus.ACCEPTED);
       return { success: true, message: 'Webhook integration verified' };
     }
     return this.pathaoService.handleInboundWebhook(dto as PathaoWebhookDto);
@@ -226,7 +235,46 @@ export class CourierController {
     return this.pathaoService.getMerchantStores();
   }
 
+  @Get('courier/pathao/health')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(
+    UserRole.SUPER_ADMIN,
+    UserRole.FULFILLMENT_OPERATOR,
+    UserRole.SUPPORT_AGENT,
+    UserRole.FINANCE_OFFICER,
+  )
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: 'Check live Pathao API connectivity' })
+  @ApiResponse({ status: 200, description: 'Pathao connectivity status returned' })
+  async getPathaoHealth() {
+    return this.pathaoService.checkHealth();
+  }
+
+  @Post('courier/pathao/sync')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(
+    UserRole.SUPER_ADMIN,
+    UserRole.FULFILLMENT_OPERATOR,
+    UserRole.SUPPORT_AGENT,
+    UserRole.FINANCE_OFFICER,
+  )
+  @ApiBearerAuth('JWT-auth')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Bulk sync active Pathao consignments and COD settlement status' })
+  @ApiResponse({ status: 200, description: 'Active Pathao consignments synchronized' })
+  async syncPathaoConsignments(@Query('limit') limit?: number) {
+    return this.pathaoService.syncActiveConsignments(limit ? Number(limit) : 50);
+  }
+
   @Get('courier/pathao/tracking/:consignmentId')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(
+    UserRole.SUPER_ADMIN,
+    UserRole.FULFILLMENT_OPERATOR,
+    UserRole.SUPPORT_AGENT,
+    UserRole.FINANCE_OFFICER,
+  )
+  @ApiBearerAuth('JWT-auth')
   @ApiOperation({
     summary: 'Query live Pathao consignment delivery status',
     description: 'Fetches real-time rider tracking, delivery milestone, and dispatch status by consignment ID.',

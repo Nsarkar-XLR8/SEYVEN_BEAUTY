@@ -253,6 +253,11 @@ model Order {
   returnedAt               DateTime?          @map("returned_at") @db.Timestamptz(6)
   returnConsignmentId      String?            @map("return_consignment_id") @db.VarChar(100)
   returnCourierStatus      String?            @map("return_courier_status") @db.VarChar(100)
+  courierProvider          String?            @map("courier_provider") @db.VarChar(30)
+  courierPaymentStatus     String?            @map("courier_payment_status") @db.VarChar(30)
+  courierInvoiceId         String?            @map("courier_invoice_id") @db.VarChar(100)
+  courierDeliveryFeeBdt    Decimal?           @map("courier_delivery_fee_bdt") @db.Decimal(10, 2)
+  courierCodFeeBdt         Decimal?           @map("courier_cod_fee_bdt") @db.Decimal(10, 2)
   createdAt           DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt           DateTime                @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
   loyaltyTransactions LoyaltyTransaction[]

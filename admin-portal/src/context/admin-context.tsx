@@ -110,6 +110,8 @@ interface AdminContextType {
     autoBookPathao?: boolean;
   }) => Promise<AdminOrder>;
   refreshOrders: () => Promise<void>;
+  syncPathaoOrders: () => Promise<{ success: boolean; scanned?: number; updatedCount?: number; settledCount?: number; message?: string }>;
+  checkPathaoHealth: () => Promise<{ connected: boolean; storeCount?: number; error?: string }>;
   isSyncingOrders: boolean;
   deleteOrder: (orderId: string) => Promise<{ success: boolean; message?: string }>;
 
@@ -448,15 +450,33 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
 
       const normalized = allRaw.map((o: any) => {
         const trackId = o.consignmentId || o.courierBookingId || o.trackingCode;
+        const providerUpper = String(o.courierProvider || '').toUpperCase();
+        const inferredCourier =
+          providerUpper === 'PATHAO'
+            ? 'Pathao'
+            : providerUpper === 'STEADFAST'
+            ? 'Steadfast'
+            : o.courier;
+        const isSteadfast = inferredCourier === 'Steadfast' || providerUpper === 'STEADFAST';
+        const isPathao = inferredCourier === 'Pathao' || providerUpper === 'PATHAO';
+        const defaultTrackingUrl = trackId
+          ? isSteadfast
+            ? `https://steadfast.com.bd/t/${trackId}`
+            : isPathao
+            ? `https://merchant.pathao.com/tracking?consignment_id=${trackId}`
+            : undefined
+          : undefined;
         return {
           ...o,
           id: o.orderNumber || o.id,
+          courier: inferredCourier,
+          courierProvider: o.courierProvider || null,
+          courierPaymentStatus: o.courierPaymentStatus || null,
+          courierInvoiceId: o.courierInvoiceId || null,
+          courierDeliveryFeeBdt: o.courierDeliveryFeeBdt != null ? Number(o.courierDeliveryFeeBdt) : null,
+          courierCodFeeBdt: o.courierCodFeeBdt != null ? Number(o.courierCodFeeBdt) : null,
           consignmentId: trackId,
-          courierTrackingUrl:
-            o.courierTrackingUrl ||
-            (trackId
-              ? `https://merchant.pathao.com/tracking?consignment_id=${trackId}`
-              : undefined),
+          courierTrackingUrl: o.courierTrackingUrl || defaultTrackingUrl,
         };
       });
       setOrders(normalized);
@@ -639,7 +659,36 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
 
     initAuthAndData();
 
-    return () => {
+    const syncPathaoOrders = async () => {
+    try {
+      const res = await adminFetch(`${API_BASE_URL}/courier/pathao/sync`, { method: 'POST' }, handleUnauthorized);
+      const data = await res.json();
+      if (!res.ok) {
+        return { success: false, message: data?.message || 'Pathao sync failed' };
+      }
+      await refreshOrders();
+      return {
+        success: true,
+        scanned: data.scanned || 0,
+        updatedCount: data.updatedCount || 0,
+        settledCount: data.settledCount || 0,
+      };
+    } catch (err: any) {
+      return { success: false, message: err?.message || 'Network error syncing Pathao' };
+    }
+  };
+
+  const checkPathaoHealth = async () => {
+    try {
+      const res = await adminFetch(`${API_BASE_URL}/courier/pathao/health`, {}, handleUnauthorized);
+      if (!res.ok) return { connected: false, error: `HTTP ${res.status}` };
+      return await res.json();
+    } catch (err: any) {
+      return { connected: false, error: err?.message || 'Unreachable' };
+    }
+  };
+
+  return () => {
       if (orderPollInterval) clearInterval(orderPollInterval);
     };
   }, [logout]);
@@ -689,7 +738,36 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
       }
     }, 15000);
 
-    return () => {
+    const syncPathaoOrders = async () => {
+    try {
+      const res = await adminFetch(`${API_BASE_URL}/courier/pathao/sync`, { method: 'POST' }, handleUnauthorized);
+      const data = await res.json();
+      if (!res.ok) {
+        return { success: false, message: data?.message || 'Pathao sync failed' };
+      }
+      await refreshOrders();
+      return {
+        success: true,
+        scanned: data.scanned || 0,
+        updatedCount: data.updatedCount || 0,
+        settledCount: data.settledCount || 0,
+      };
+    } catch (err: any) {
+      return { success: false, message: err?.message || 'Network error syncing Pathao' };
+    }
+  };
+
+  const checkPathaoHealth = async () => {
+    try {
+      const res = await adminFetch(`${API_BASE_URL}/courier/pathao/health`, {}, handleUnauthorized);
+      if (!res.ok) return { connected: false, error: `HTTP ${res.status}` };
+      return await res.json();
+    } catch (err: any) {
+      return { connected: false, error: err?.message || 'Unreachable' };
+    }
+  };
+
+  return () => {
       events.forEach((evt) => window.removeEventListener(evt, recordActivity));
       clearInterval(watchdogInterval);
     };
@@ -1151,13 +1229,17 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
       trackingUrl = `https://${courier.toLowerCase()}.com/track/${finalConsignmentId}`;
     }
 
-    adminFetch(`${apiUrl}/admin/orders/${orderId}/status`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ status: 'SHIPPED', trackingCode: finalConsignmentId }),
-    }, handleUnauthorized).catch(() => {});
+    try {
+      await adminFetch(`${apiUrl}/admin/orders/${orderId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ status: 'SHIPPED', trackingCode: finalConsignmentId }),
+      }, handleUnauthorized);
+    } catch {
+      // Non-blocking: order remains BOOKED with consignmentId in DB
+    }
 
     setOrders((prev) => {
       const updated = prev.map((o) =>
@@ -1165,6 +1247,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
           ? {
               ...o,
               courier,
+              courierProvider: courier.toUpperCase(),
               consignmentId: finalConsignmentId,
               status: 'SHIPPED' as OrderStatus,
               courierTrackingUrl: trackingUrl,
@@ -1714,6 +1797,35 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
     setLastPurgedAt(now);
   };
 
+  const syncPathaoOrders = async () => {
+    try {
+      const res = await adminFetch(`${API_BASE_URL}/courier/pathao/sync`, { method: 'POST' }, handleUnauthorized);
+      const data = await res.json();
+      if (!res.ok) {
+        return { success: false, message: data?.message || 'Pathao sync failed' };
+      }
+      await refreshOrders();
+      return {
+        success: true,
+        scanned: data.scanned || 0,
+        updatedCount: data.updatedCount || 0,
+        settledCount: data.settledCount || 0,
+      };
+    } catch (err: any) {
+      return { success: false, message: err?.message || 'Network error syncing Pathao' };
+    }
+  };
+
+  const checkPathaoHealth = async () => {
+    try {
+      const res = await adminFetch(`${API_BASE_URL}/courier/pathao/health`, {}, handleUnauthorized);
+      if (!res.ok) return { connected: false, error: `HTTP ${res.status}` };
+      return await res.json();
+    } catch (err: any) {
+      return { connected: false, error: err?.message || 'Unreachable' };
+    }
+  };
+
   return (
     <AdminContext.Provider
       value={{
@@ -1735,6 +1847,8 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
         addManualOrder,
         createReplacementOrder,
         refreshOrders,
+        syncPathaoOrders,
+        checkPathaoHealth,
         isSyncingOrders,
         deleteOrder,
         categories,

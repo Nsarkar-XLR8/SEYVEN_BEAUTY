@@ -189,6 +189,7 @@ export class SteadfastService {
           where: { id: order.id },
           data: {
             status: OrderStatus.BOOKED,
+            courierProvider: 'STEADFAST',
             courierBookingId: consignmentId,
             trackingCode: trackingCode,
           },
@@ -216,6 +217,7 @@ export class SteadfastService {
         await tx.order.update({
           where: { id: order.id },
           data: {
+            courierProvider: 'STEADFAST',
             courierBookingId: consignmentId,
             trackingCode: trackingCode,
           },

@@ -232,7 +232,7 @@ describe('PathaoService', () => {
       expect(prisma.order.update).toHaveBeenCalledWith(
         expect.objectContaining({
           where: { id: 'ord-123' },
-          data: { status: OrderStatus.DELIVERED },
+          data: expect.objectContaining({ status: OrderStatus.DELIVERED }),
         }),
       );
 
@@ -247,7 +247,7 @@ describe('PathaoService', () => {
 
       // Verify idempotency cache set
       expect(redisService.set).toHaveBeenCalledWith(
-        'idempotency:pathao:webhook:DB1029384:delivered',
+        'idempotency:pathao:webhook:DB1029384::delivered:',
         'PROCESSED',
         604800,
       );
@@ -268,7 +268,7 @@ describe('PathaoService', () => {
       expect(result.newStatus).toBe(OrderStatus.SHIPPED);
       expect(prisma.order.update).toHaveBeenCalledWith(
         expect.objectContaining({
-          data: { status: OrderStatus.SHIPPED },
+          data: expect.objectContaining({ status: OrderStatus.SHIPPED }),
         }),
       );
     });

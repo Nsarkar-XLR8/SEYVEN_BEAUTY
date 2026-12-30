@@ -18,7 +18,7 @@ import {
   PathaoCreateOrderResponse,
   PathaoTrackingResponse,
 } from '../interfaces/pathao.interface';
-import { OrderStatus } from '@prisma/client';
+import { OrderStatus, PaymentStatus } from '@prisma/client';
 import { v4 as uuidv4 } from 'uuid';
 import { detectDistrictFromAddress } from '../../../common/utils/district-resolver.util';
 import { BD_OFFICIAL_DISTRICTS_GEO } from './logistics.service';
@@ -237,8 +237,12 @@ export class PathaoService {
           where: { id: order.id },
           data: {
             status: OrderStatus.BOOKED,
+            courierProvider: 'PATHAO',
             courierBookingId: consignmentId,
             trackingCode: consignmentId,
+            ...(bookingResponse.data.delivery_fee != null
+              ? { courierDeliveryFeeBdt: Number(bookingResponse.data.delivery_fee) }
+              : {}),
           },
         });
 
@@ -265,6 +269,7 @@ export class PathaoService {
         await tx.order.update({
           where: { id: order.id },
           data: {
+            courierProvider: 'PATHAO',
             courierBookingId: consignmentId,
             trackingCode: consignmentId,
           },
@@ -296,10 +301,11 @@ export class PathaoService {
    * Idempotent Inbound Webhook handler syncing Pathao delivery status to SEYVEN Order Lifecycle
    */
   async handleInboundWebhook(dto: PathaoWebhookDto) {
-    const rawStatus = (dto.order_status_slug || dto.order_status || '').toLowerCase().trim();
+    const rawEvent = (dto.event || '').toLowerCase().trim();
+    const rawStatus = (dto.order_status_slug || dto.order_status || rawEvent || '').toLowerCase().trim();
 
     // 1. Sliding Window Redis Idempotency Guard (7 Days)
-    const idempotencyKey = `idempotency:pathao:webhook:${dto.consignment_id}:${rawStatus}`;
+    const idempotencyKey = `idempotency:pathao:webhook:${dto.consignment_id}:${rawEvent}:${rawStatus}:${dto.payment_status || ''}`;
     const alreadyProcessed = await this.redisService.get(idempotencyKey);
     if (alreadyProcessed) {
       this.logger.debug(
@@ -316,7 +322,7 @@ export class PathaoService {
     const order = await this.prisma.order.findFirst({
       where: {
         OR: [
-          { orderNumber: dto.merchant_order_id },
+          ...(dto.merchant_order_id ? [{ orderNumber: dto.merchant_order_id }] : []),
           { courierBookingId: dto.consignment_id },
           { trackingCode: dto.consignment_id },
         ],
@@ -334,8 +340,30 @@ export class PathaoService {
       };
     }
 
-    // 3. Map Pathao Delivery Status to Domain OrderStatus
-    const targetStatus = this.mapPathaoStatusToDomain(rawStatus);
+    // 3. Map Pathao Delivery Status & Settlement Signals
+    const targetStatus = this.mapPathaoStatusToDomain(rawStatus, rawEvent);
+    const isPaidEvent =
+      rawStatus === 'paid' ||
+      rawEvent === 'order.paid' ||
+      (dto.payment_status || '').toLowerCase() === 'paid';
+
+    // Best-effort enrichment from /orders/:id/info for invoice_id & payment_status on terminal/paid events
+    let infoPaymentStatus = dto.payment_status || null;
+    let infoInvoiceId = dto.invoice_id || null;
+    if ((targetStatus === OrderStatus.DELIVERED || isPaidEvent) && typeof (this.pathaoApiClient as any).getOrderInfo === 'function') {
+      try {
+        const info = await this.pathaoApiClient.getOrderInfo(dto.consignment_id);
+        if (info?.data) {
+          infoPaymentStatus = info.data.payment_status || infoPaymentStatus;
+          infoInvoiceId = info.data.invoice_id || infoInvoiceId;
+        }
+      } catch {
+        // Non-blocking: webhook still succeeds even if /info times out
+      }
+    }
+
+    const normalizedCourierPayment =
+      (infoPaymentStatus || '').toLowerCase() === 'paid' || isPaidEvent ? 'PAID' : undefined;
 
     if (targetStatus && targetStatus !== order.status) {
       // Validate Monotonic Forward Transition Guard
@@ -345,6 +373,14 @@ export class PathaoService {
             where: { id: order.id },
             data: {
               status: targetStatus,
+              courierProvider: order.courierProvider || 'PATHAO',
+              ...(normalizedCourierPayment
+                ? {
+                    courierPaymentStatus: normalizedCourierPayment,
+                    paymentStatus: PaymentStatus.PAID,
+                  }
+                : {}),
+              ...(infoInvoiceId ? { courierInvoiceId: infoInvoiceId } : {}),
               ...(targetStatus === OrderStatus.RETURNED
                 ? {
                     returnReceiptStatus: order.returnReceiptStatus || 'NOT_RECEIVED',
@@ -363,11 +399,14 @@ export class PathaoService {
               action: 'COURIER_WEBHOOK_STATUS_SYNC',
               previousStatus: order.status,
               newStatus: targetStatus,
-              reason: `Pathao status synced: '${dto.order_status}'${dto.reason ? ` (${dto.reason})` : ''}`,
+              reason: `Pathao status synced: '${dto.order_status || rawEvent}'${dto.reason ? ` (${dto.reason})` : ''}`,
               metadata: {
                 courier: 'PATHAO',
                 consignmentId: dto.consignment_id,
-                rawStatus: dto.order_status,
+                event: dto.event || null,
+                rawStatus: dto.order_status || rawStatus,
+                paymentStatus: infoPaymentStatus,
+                invoiceId: infoInvoiceId,
                 collectedAmount: dto.collected_amount || null,
                 reason: dto.reason || null,
               },
@@ -400,6 +439,45 @@ export class PathaoService {
           `[Pathao Webhook] Monotonic guard prevented invalid status transition from '${order.status}' to '${targetStatus}' for order ${order.orderNumber}.`,
         );
       }
+    } else if (normalizedCourierPayment || infoInvoiceId || rawStatus || rawEvent) {
+      // Handle COD settlement ('Paid') or hold/failure events ('On Hold', 'delivery_failed', 'pickup_failed', 'pickup_cancel')
+      await this.prisma.$transaction(async (tx) => {
+        if (normalizedCourierPayment || infoInvoiceId) {
+          await tx.order.update({
+            where: { id: order.id },
+            data: {
+              courierProvider: order.courierProvider || 'PATHAO',
+              ...(normalizedCourierPayment
+                ? {
+                    courierPaymentStatus: normalizedCourierPayment,
+                    paymentStatus: PaymentStatus.PAID,
+                  }
+                : {}),
+              ...(infoInvoiceId ? { courierInvoiceId: infoInvoiceId } : {}),
+            },
+          });
+        }
+
+        await tx.orderAuditLog.create({
+          data: {
+            id: uuidv4(),
+            orderId: order.id,
+            action: normalizedCourierPayment ? 'COURIER_COD_SETTLED' : 'COURIER_WEBHOOK_EVENT',
+            previousStatus: order.status,
+            newStatus: order.status,
+            reason: `Pathao event '${dto.order_status || dto.event || rawStatus}'${dto.reason ? ` (${dto.reason})` : ''}${infoInvoiceId ? ` [Invoice: ${infoInvoiceId}]` : ''}`,
+            metadata: {
+              courier: 'PATHAO',
+              consignmentId: dto.consignment_id,
+              event: dto.event || null,
+              rawStatus: dto.order_status || rawStatus,
+              paymentStatus: infoPaymentStatus,
+              invoiceId: infoInvoiceId,
+              reason: dto.reason || null,
+            },
+          },
+        });
+      });
     }
 
     // 4. Mark processed in Redis with 7-day TTL
@@ -411,14 +489,152 @@ export class PathaoService {
       orderNumber: order.orderNumber,
       previousStatus: order.status,
       newStatus: targetStatus || order.status,
+      paymentStatus: infoPaymentStatus,
+      invoiceId: infoInvoiceId,
     };
   }
 
   /**
-   * Real-time tracking query from Pathao API
+   * Real-time tracking query from Pathao API (combines /orders/:id and /orders/:id/info)
    */
   async getTrackingStatus(consignmentId: string): Promise<PathaoTrackingResponse> {
-    return this.pathaoApiClient.getTrackingStatus(consignmentId);
+    const tracking = await this.pathaoApiClient.getTrackingStatus(consignmentId);
+    if (typeof (this.pathaoApiClient as any).getOrderInfo === 'function') {
+      try {
+        const info = await this.pathaoApiClient.getOrderInfo(consignmentId);
+        if (info?.data && tracking?.data) {
+          tracking.data.payment_status = info.data.payment_status ?? tracking.data.payment_status;
+          tracking.data.invoice_id = info.data.invoice_id ?? tracking.data.invoice_id;
+        }
+      } catch {
+        // Non-blocking fallback
+      }
+    }
+    return tracking;
+  }
+
+  /**
+   * Sync active Pathao consignments (BOOKED / SHIPPED, and DELIVERED awaiting COD settlement)
+   */
+  async syncActiveConsignments(limit = 50) {
+    const candidates = await this.prisma.order.findMany({
+      where: {
+        OR: [
+          { courierProvider: 'PATHAO' },
+          { courierProvider: null, courierBookingId: { startsWith: 'D' } },
+        ],
+        AND: [
+          {
+            OR: [
+              { status: { in: [OrderStatus.BOOKED, OrderStatus.SHIPPED] } },
+              {
+                status: OrderStatus.DELIVERED,
+                OR: [{ courierPaymentStatus: null }, { courierPaymentStatus: { not: 'PAID' } }],
+              },
+            ],
+          },
+          {
+            OR: [{ courierBookingId: { not: null } }, { trackingCode: { not: null } }],
+          },
+        ],
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: limit,
+    });
+
+    let updatedCount = 0;
+    let settledCount = 0;
+    const errors: Array<{ orderNumber: string; error: string }> = [];
+
+    for (const order of candidates) {
+      const consignmentId = order.courierBookingId || order.trackingCode;
+      if (!consignmentId) continue;
+
+      try {
+        const infoRes = await this.pathaoApiClient.getOrderInfo(consignmentId);
+        const info = infoRes?.data;
+        if (!info) continue;
+
+        const rawStatus = (info.order_status_slug || info.order_status || '').toLowerCase().trim();
+        const mappedStatus = this.mapPathaoStatusToDomain(rawStatus);
+        const isPaid = (info.payment_status || '').toLowerCase() === 'paid';
+
+        let deliveryFee: number | undefined;
+        let codFee: number | undefined;
+        if (mappedStatus === OrderStatus.DELIVERED || isPaid) {
+          try {
+            const detail = await this.pathaoApiClient.getTrackingStatus(consignmentId);
+            if (detail?.data?.delivery_fee != null) deliveryFee = Number(detail.data.delivery_fee);
+            if (detail?.data?.cod_fee != null) codFee = Number(detail.data.cod_fee);
+          } catch {
+            // Optional fee enrichment
+          }
+        }
+
+        const updateData: Record<string, any> = {
+          courierProvider: 'PATHAO',
+        };
+        if (mappedStatus && mappedStatus !== order.status && OrderStateMachine.canTransition(order.status, mappedStatus)) {
+          updateData.status = mappedStatus;
+          if (mappedStatus === OrderStatus.RETURNED) {
+            updateData.returnReceiptStatus = order.returnReceiptStatus || 'NOT_RECEIVED';
+            updateData.returnedAt = (order as any).returnedAt || new Date();
+            updateData.returnCourierStatus = info.order_status || 'Return In Transit';
+          }
+        }
+        if (isPaid) {
+          updateData.courierPaymentStatus = 'PAID';
+          updateData.paymentStatus = PaymentStatus.PAID;
+        } else if (info.payment_status) {
+          updateData.courierPaymentStatus = info.payment_status.toUpperCase();
+        }
+        if (info.invoice_id) {
+          updateData.courierInvoiceId = info.invoice_id;
+        }
+        if (deliveryFee != null) updateData.courierDeliveryFeeBdt = deliveryFee;
+        if (codFee != null) updateData.courierCodFeeBdt = codFee;
+
+        await this.prisma.order.update({
+          where: { id: order.id },
+          data: updateData,
+        });
+
+        if (updateData.status) updatedCount++;
+        if (isPaid && order.courierPaymentStatus !== 'PAID') settledCount++;
+      } catch (err: any) {
+        errors.push({ orderNumber: order.orderNumber, error: err?.message || 'Sync failed' });
+      }
+    }
+
+    return {
+      success: true,
+      scanned: candidates.length,
+      updatedCount,
+      settledCount,
+      errors,
+      syncedAt: new Date().toISOString(),
+    };
+  }
+
+  /**
+   * Live Pathao API connectivity check
+   */
+  async checkHealth() {
+    try {
+      const storesRes = await this.pathaoApiClient.getStores();
+      const stores = storesRes?.data?.data || storesRes?.data || [];
+      return {
+        connected: true,
+        storeCount: Array.isArray(stores) ? stores.length : 0,
+        checkedAt: new Date().toISOString(),
+      };
+    } catch (err: any) {
+      return {
+        connected: false,
+        error: err?.message || 'Pathao API unreachable',
+        checkedAt: new Date().toISOString(),
+      };
+    }
   }
 
   /**
@@ -438,35 +654,51 @@ export class PathaoService {
   /**
    * Map Pathao raw statuses to SEYVEN strict OrderStatus enum
    */
-  private mapPathaoStatusToDomain(rawStatus: string): OrderStatus | null {
-    switch (rawStatus) {
-      case 'delivered':
-        return OrderStatus.DELIVERED;
-      case 'partial_delivered':
-      case 'partial-delivered':
-        return OrderStatus.PARTIALLY_DELIVERED;
-      case 'in_transit':
-      case 'in-transit':
-      case 'picked':
-      case 'pickup_requested':
-      case 'dispatched':
-        return OrderStatus.SHIPPED;
-      case 'returned':
-      case 'return_received':
-      case 'paid_return':
-      case 'paid-return':
-      case 'paid return':
-      case 'return':
-        return OrderStatus.RETURNED;
-      case 'cancelled':
-        return OrderStatus.CANCELLED;
-      case 'pending':
-      case 'accepted':
-      case 'assigned':
-        return OrderStatus.BOOKED;
-      default:
-        return null;
+  private mapPathaoStatusToDomain(rawStatus: string, rawEvent = ''): OrderStatus | null {
+    const normalized = rawStatus.toLowerCase().trim();
+    const eventNorm = rawEvent.toLowerCase().trim();
+
+    if (eventNorm === 'order.delivered' || normalized === 'delivered') {
+      return OrderStatus.DELIVERED;
     }
+    if (eventNorm === 'order.partial-delivery' || normalized === 'partial_delivered' || normalized === 'partial-delivered') {
+      return OrderStatus.PARTIALLY_DELIVERED;
+    }
+    if (
+      eventNorm === 'order.returned' ||
+      normalized === 'returned' ||
+      normalized === 'return_received' ||
+      normalized === 'paid_return' ||
+      normalized === 'paid-return' ||
+      normalized === 'paid return' ||
+      normalized === 'returning' ||
+      normalized === 'return_in_transit' ||
+      normalized === 'return_id' ||
+      normalized === 'return'
+    ) {
+      return OrderStatus.RETURNED;
+    }
+    if (
+      normalized === 'in_transit' ||
+      normalized === 'in-transit' ||
+      normalized === 'picked' ||
+      normalized === 'pickup_requested' ||
+      normalized === 'dispatched' ||
+      normalized === 'out_for_delivery' ||
+      normalized === 'out-for-delivery' ||
+      normalized === 'out for delivery'
+    ) {
+      return OrderStatus.SHIPPED;
+    }
+    if (normalized === 'cancelled') {
+      return OrderStatus.CANCELLED;
+    }
+    if (normalized === 'pending' || normalized === 'accepted' || normalized === 'assigned') {
+      return OrderStatus.BOOKED;
+    }
+    // Note: on_hold, delivery_failed, pickup_failed, pickup_cancel, paid intentionally return null
+    // so they are logged/settled without falsely mutating fulfillment status.
+    return null;
   }
 }
 

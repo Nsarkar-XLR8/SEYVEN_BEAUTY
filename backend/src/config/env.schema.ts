@@ -71,6 +71,7 @@ export const envSchema = z.object({
   PATHAO_USERNAME: z.string().default('sandbox_merchant@seyven.com'),
   PATHAO_PASSWORD: z.string().default('mock_pathao_pass_2026'),
   PATHAO_STORE_ID: z.coerce.number().default(12345),
+  PATHAO_MERCHANT_ID: z.string().optional(),
   PATHAO_WEBHOOK_SECRET: z.string().default('mock_pathao_webhook_secret_2026'),
 
   // Steadfast Courier Logistics Configurations (Fallback / Supplementary)

@@ -77,6 +77,11 @@ export interface AdminOrder {
   codVerification: CODVerificationStatus;
   fraudAnalysis?: FraudAnalysisResult;
   courier?: 'Pathao' | 'Steadfast';
+  courierProvider?: 'PATHAO' | 'STEADFAST' | string | null;
+  courierPaymentStatus?: 'PENDING' | 'PAID' | string | null;
+  courierInvoiceId?: string | null;
+  courierDeliveryFeeBdt?: number | null;
+  courierCodFeeBdt?: number | null;
   consignmentId?: string;
   courierTrackingUrl?: string;
   agentNotes?: string;

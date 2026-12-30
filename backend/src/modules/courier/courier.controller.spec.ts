@@ -9,6 +9,7 @@ import { UserRole } from '@prisma/client';
 
 import { CourierRoutingService } from './services/courier-routing.service';
 import { CourierPartner } from './dto/smart-dispatch.dto';
+import { LogisticsService } from './services/logistics.service';
 
 describe('CourierController', () => {
   let controller: CourierController;
@@ -84,6 +85,7 @@ describe('CourierController', () => {
         { provide: PathaoService, useValue: pathaoService },
         { provide: SteadfastService, useValue: steadfastService },
         { provide: CourierRoutingService, useValue: courierRoutingService },
+        { provide: LogisticsService, useValue: {} },
         { provide: TokenService, useValue: mockTokenService },
         {
           provide: ConfigService,

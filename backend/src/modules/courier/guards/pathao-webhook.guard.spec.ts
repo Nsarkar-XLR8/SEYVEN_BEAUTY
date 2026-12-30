@@ -50,6 +50,16 @@ describe('PathaoWebhookGuard', () => {
     expect(guard.canActivate(ctx)).toBe(true);
   });
 
+  it('should verify X-Pathao-Merchant-Webhook-Integration-Secret header on POST webhook payload', () => {
+    const body = { consignment_id: 'DB1029384', order_status: 'Delivered' };
+    const ctx = createMockContext(
+      { 'x-pathao-merchant-webhook-integration-secret': webhookSecret },
+      body,
+      'POST',
+    );
+    expect(guard.canActivate(ctx)).toBe(true);
+  });
+
   it('should throw UnauthorizedException if signature header is missing', () => {
     const ctx = createMockContext({}, { data: 'test' }, 'POST');
     expect(() => guard.canActivate(ctx)).toThrow(UnauthorizedException);

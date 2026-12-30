@@ -31,8 +31,13 @@ export class PathaoWebhookGuard implements CanActivate {
       return true;
     }
 
-    // 2. Extract signature from Pathao header variants
+    // 2. Extract secret/signature from Pathao header variants
+    // Pathao Aladdin sends X-Pathao-Merchant-Webhook-Integration-Secret on webhook deliveries
+    const integrationSecretHeader =
+      request.headers['x-pathao-merchant-webhook-integration-secret'];
+
     const signature =
+      integrationSecretHeader ||
       request.headers['x-pathao-signature'] ||
       request.headers['x-signature'] ||
       request.query?.signature ||

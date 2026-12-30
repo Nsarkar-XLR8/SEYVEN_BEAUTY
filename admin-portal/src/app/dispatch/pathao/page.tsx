@@ -34,11 +34,24 @@ function getTrackingId(order: AdminOrder): string {
   return order.consignmentId || rec.courierBookingId || rec.trackingCode || '';
 }
 
+function isPathaoOrder(order: AdminOrder): boolean {
+  const provider = (order.courierProvider || '').toUpperCase();
+  if (provider === 'PATHAO') return true;
+  if (provider === 'STEADFAST') return false;
+  const courier = (order.courier || '').toLowerCase();
+  if (courier.includes('pathao')) return true;
+  if (courier.includes('steadfast')) return false;
+  // Legacy fallback before courierProvider backfill: Pathao consignment IDs start with D (e.g. DS..., DA..., DB...)
+  const trackingId = getTrackingId(order).toUpperCase();
+  return /^D[A-Z0-9]{6,}$/.test(trackingId);
+}
+
 export default function PathaoOperationsDeskPage() {
-  const { orders, updateOrderStatus } = useAdmin();
+  const { orders, updateOrderStatus, syncPathaoOrders, checkPathaoHealth } = useAdmin();
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [apiStatus, setApiStatus] = useState<'checking' | 'connected' | 'disconnected'>('checking');
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -46,19 +59,26 @@ export default function PathaoOperationsDeskPage() {
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    let active = true;
+    checkPathaoHealth().then((res) => {
+      if (active) {
+        setApiStatus(res.connected ? 'connected' : 'disconnected');
+      }
+    });
     return () => {
+      active = false;
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
 
-  // Filter orders assigned to Pathao (unchanged business logic)
+  // Filter orders strictly assigned to Pathao (includes BOOKED + SHIPPED active consignments)
   const pathaoInTransit = useMemo(
     () =>
       orders.filter(
         (o) =>
-          o.status === 'SHIPPED' &&
-          ((o.courier || '').toLowerCase().includes('pathao') || !o.courier)
+          ((o.status as string) === 'BOOKED' || o.status === 'SHIPPED') &&
+          isPathaoOrder(o)
       ),
     [orders]
   );
@@ -68,7 +88,7 @@ export default function PathaoOperationsDeskPage() {
       orders.filter(
         (o) =>
           o.status === 'DELIVERED' &&
-          ((o.courier || '').toLowerCase().includes('pathao') || !o.courier)
+          isPathaoOrder(o)
       ),
     [orders]
   );
@@ -117,16 +137,28 @@ export default function PathaoOperationsDeskPage() {
   };
 
   const handleMarkDelivered = (order: AdminOrder) => {
-    updateOrderStatus(order.id, 'DELIVERED', 'Delivered by Pathao Courier. COD reconciled.');
-    showToast(`Order ${order.id} marked as DELIVERED.`);
+    updateOrderStatus(order.id, 'DELIVERED', 'Delivered by Pathao Courier (COD settlement pending).');
+    showToast(`Order ${order.id} marked as DELIVERED (COD settlement pending).`);
   };
 
-  const handleRefresh = () => {
+  const handleRefresh = async () => {
     setIsRefreshing(true);
-    setTimeout(() => {
+    try {
+      const [health, syncRes] = await Promise.all([
+        checkPathaoHealth(),
+        syncPathaoOrders(),
+      ]);
+      setApiStatus(health.connected ? 'connected' : 'disconnected');
+      if (syncRes.success) {
+        showToast(
+          `Pathao synced: ${syncRes.scanned ?? 0} checked, ${syncRes.updatedCount ?? 0} updated, ${syncRes.settledCount ?? 0} COD settled.`
+        );
+      } else {
+        showToast(`⚠️ ${syncRes.message || 'Pathao sync failed'}`);
+      }
+    } finally {
       setIsRefreshing(false);
-      showToast('Pathao Hermes API synced successfully.');
-    }, 800);
+    }
   };
 
   const handleCopyTracking = async (trackingId: string) => {
@@ -365,12 +397,34 @@ export default function PathaoOperationsDeskPage() {
           </div>
 
           <div className="flex items-center justify-between gap-2 pt-3 border-t border-[#E6DFD5]/70">
-            <span className="inline-flex items-center gap-2 rounded-full bg-emerald-50 px-2.5 py-1 text-[10px] font-mono font-semibold text-emerald-700 ring-1 ring-emerald-200/80">
+            <span
+              className={`inline-flex items-center gap-2 rounded-full px-2.5 py-1 text-[10px] font-mono font-semibold ring-1 ${
+                apiStatus === 'connected'
+                  ? 'bg-emerald-50 text-emerald-700 ring-emerald-200/80'
+                  : apiStatus === 'disconnected'
+                  ? 'bg-rose-50 text-rose-700 ring-rose-200/80'
+                  : 'bg-amber-50 text-amber-700 ring-amber-200/80'
+              }`}
+            >
               <span className="relative flex h-2 w-2">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
+                {apiStatus === 'connected' && (
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60" />
+                )}
+                <span
+                  className={`relative inline-flex rounded-full h-2 w-2 ${
+                    apiStatus === 'connected'
+                      ? 'bg-emerald-500'
+                      : apiStatus === 'disconnected'
+                      ? 'bg-rose-500'
+                      : 'bg-amber-500'
+                  }`}
+                />
               </span>
-              API Connected
+              {apiStatus === 'connected'
+                ? 'API Connected'
+                : apiStatus === 'disconnected'
+                ? 'API Disconnected'
+                : 'Checking API...'}
             </span>
             <span className="text-[10px] font-mono text-[#1C1917]/45 truncate">
               api-hermes.pathao.com
@@ -569,8 +623,16 @@ export default function PathaoOperationsDeskPage() {
                       <div className="font-mono text-base font-bold text-[#1C1917] tabular-nums">
                         {formatBdt(order.totalAmount)}
                       </div>
-                      <div className="text-[10px] font-mono text-[#1C1917]/40 hidden lg:block mt-0.5">
-                        Cash on Delivery
+                      <div className="text-[10px] font-mono mt-0.5">
+                        {order.courierPaymentStatus === 'PAID' ? (
+                          <span className="text-emerald-700 font-semibold">
+                            COD Settled{order.courierInvoiceId ? ` (#${order.courierInvoiceId})` : ''}
+                          </span>
+                        ) : (
+                          <span className="text-[#1C1917]/45">
+                            COD Pending
+                          </span>
+                        )}
                       </div>
                     </div>
 

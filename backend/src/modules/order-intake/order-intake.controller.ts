@@ -19,10 +19,13 @@ export class OrderIntakeController {
       }
     }
 
-    // fire-and-forget; always ack 200 to Telegram
-    this.service.handleUpdate(body).catch((err) => {
+    // Await processing so background completion is guaranteed before response ends,
+    // while still acking HTTP 200 { ok: true } to Telegram to prevent retry storms.
+    try {
+      await this.service.handleUpdate(body);
+    } catch (err: any) {
       this.logger.error(`Order intake handleUpdate error: ${err?.message || err}`);
-    });
+    }
     return { ok: true };
   }
 }

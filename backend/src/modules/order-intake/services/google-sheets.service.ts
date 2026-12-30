@@ -1,6 +1,8 @@
 ﻿import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createSign } from 'crypto';
+import * as https from 'https';
+import { URL } from 'url';
 import { ParsedOrder } from '../order-intake.parser';
 
 export interface DuplicateAppendResult {
@@ -93,6 +95,58 @@ export class GoogleSheetsService {
   private get tab() { return this.config.get<string>('ORDER_INTAKE_GOOGLE_SHEET_TAB') || 'ORDERS'; }
   private get saJson() { return this.config.get<string>('ORDER_INTAKE_GOOGLE_SERVICE_ACCOUNT_JSON') || ''; }
 
+  /** Native fetch first (keeps tests/mock compatibility); falls back to IPv4 https.request on network failures. */
+  private async httpJson(urlStr: string, method: string, headers: Record<string, string>, bodyStr?: string, timeoutMs = 15000): Promise<{ ok: boolean; status: number; data: any }> {
+    try {
+      const res = await fetch(urlStr, {
+        method,
+        headers,
+        ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const data: any = await res.json().catch(() => ({}));
+      return { ok: res.ok, status: res.status, data };
+    } catch (e: any) {
+      const isTimeout = e?.name === 'TimeoutError' || e?.name === 'AbortError' || /timeout|abort/i.test(e?.message || '');
+      if (isTimeout) throw new Error(`Google API timeout after ${timeoutMs}ms (${new URL(urlStr).hostname})`);
+      this.logger.warn(`Google API fetch network error (${e?.code || e?.cause?.code || e?.message || 'network'}) on ${method} ${new URL(urlStr).hostname} — retrying via IPv4 https`);
+      return this.httpJsonIpv4(urlStr, method, headers, bodyStr, timeoutMs);
+    }
+  }
+
+  private httpJsonIpv4(urlStr: string, method: string, headers: Record<string, string>, bodyStr?: string, timeoutMs = 15000): Promise<{ ok: boolean; status: number; data: any }> {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (fn: () => void) => { if (!settled) { settled = true; fn(); } };
+      try {
+        const url = new URL(urlStr);
+        const payload = bodyStr !== undefined ? Buffer.from(bodyStr, 'utf8') : null;
+        const hdrs: Record<string, string | number> = { ...headers };
+        if (payload) hdrs['Content-Length'] = payload.length;
+        const req = https.request(
+          { hostname: url.hostname, port: 443, path: url.pathname + url.search, method, family: 4, headers: hdrs },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => {
+              const status = res.statusCode || 0;
+              let data: any = {};
+              try { data = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { data = {}; }
+              done(() => resolve({ ok: status >= 200 && status < 300, status, data }));
+            });
+            res.on('error', (err: any) => done(() => reject(new Error(`Google IPv4 stream error: ${err?.code || err?.message || 'error'}`))));
+          },
+        );
+        req.setTimeout(timeoutMs, () => { const err: any = new Error('ETIMEDOUT'); err.code = 'ETIMEDOUT'; req.destroy(err); });
+        req.on('error', (err: any) => done(() => reject(new Error(`Google IPv4 network error: ${err?.code || err?.message || 'error'}`))));
+        if (payload) req.write(payload);
+        req.end();
+      } catch (e: any) {
+        done(() => reject(new Error(`Google IPv4 setup error: ${e?.message || e}`)));
+      }
+    });
+  }
+
   private base64url(input: Buffer | string) {
     const b = Buffer.isBuffer(input) ? input : Buffer.from(input);
     return b.toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
@@ -118,14 +172,11 @@ export class GoogleSheetsService {
     const sig = signer.sign(sa.private_key);
     const jwt = `${unsigned}.${this.base64url(sig)}`;
 
-    const res = await fetch('https://oauth2.googleapis.com/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: jwt }),
-      signal: AbortSignal.timeout(15000),
-    });
-    const data: any = await res.json().catch(() => ({}));
-    if (!res.ok || !data.access_token) throw new Error(`Google token error: ${data.error_description || data.error || res.status}`);
+    const { ok, status, data } = await this.httpJson('https://oauth2.googleapis.com/token', 'POST',
+      { 'Content-Type': 'application/x-www-form-urlencoded' },
+      new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: jwt }).toString(),
+    );
+    if (!ok || !data.access_token) throw new Error(`Google token error: ${data.error_description || data.error || status}`);
     return data.access_token;
   }
 
@@ -296,38 +347,29 @@ export class GoogleSheetsService {
 
   private async readSheet(sheetId: string, headers: Record<string, string>): Promise<string[][]> {
     const range = encodeURIComponent(`${this.tab}!A:AZ`);
-    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}`, {
-      headers,
-      signal: AbortSignal.timeout(15000),
-    });
-    const data: any = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(`Sheets read failed: ${data?.error?.message || res.status}`);
+    const { ok, status, data } = await this.httpJson(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}`, 'GET', headers);
+    if (!ok) throw new Error(`Sheets read failed: ${data?.error?.message || status}`);
     return (data?.values || []) as string[][];
   }
 
   private async readRow(sheetId: string, headers: Record<string, string>, parsed: { tab: string; row: number }, endCol: string): Promise<string[]> {
     const range = encodeURIComponent(`${parsed.tab}!A${parsed.row}:${endCol}${parsed.row}`);
-    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}`, {
-      headers,
-      signal: AbortSignal.timeout(15000),
-    });
-    const data: any = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(`Sheets read failed: ${data?.error?.message || res.status}`);
+    const { ok, status, data } = await this.httpJson(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}`, 'GET', headers);
+    if (!ok) throw new Error(`Sheets read failed: ${data?.error?.message || status}`);
     return (data?.values?.[0] || []) as string[];
   }
 
   private async writeRow(sheetId: string, headers: Record<string, string>, parsed: { tab: string; row: number }, row: any[], endCol: string): Promise<string> {
     const range = encodeURIComponent(`${parsed.tab}!A${parsed.row}:${endCol}${parsed.row}`);
-    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}?valueInputOption=USER_ENTERED`, {
-      method: 'PUT',
+    const { ok, status, data } = await this.httpJson(
+      `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}?valueInputOption=USER_ENTERED`,
+      'PUT',
       headers,
-      body: JSON.stringify({ values: [row] }),
-      signal: AbortSignal.timeout(15000),
-    });
-    const data: any = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      this.logger.warn(`Sheets update failed: ${res.status} ${JSON.stringify(data)}`);
-      throw new Error(`Sheets update failed: ${data?.error?.message || res.status}`);
+      JSON.stringify({ values: [row] }),
+    );
+    if (!ok) {
+      this.logger.warn(`Sheets update failed: ${status} ${JSON.stringify(data).slice(0, 300)}`);
+      throw new Error(`Sheets update failed: ${data?.error?.message || status}`);
     }
     return `${parsed.tab}!A${parsed.row}:${endCol}${parsed.row}`;
   }
@@ -347,43 +389,75 @@ export class GoogleSheetsService {
     const orderIdIdx = layout.byField.orderId;
     const endCol = this.columnLetter(layout.width - 1);
 
-    const rowIndex = rows.findIndex((r) =>
-      String(r[msgIdx] ?? '').trim() === String(meta.messageId) &&
-      String(r[chatIdx] ?? '').trim() === String(meta.chatId));
-    if (rowIndex >= 0) return `${this.tab}!A${rowIndex + 1}:${endCol}${rowIndex + 1}`;
+    // Detect actual header row so we never match/overwrite headers or confuse them with data
+    const headerMatchedCount = (rows[0] || []).filter((c) => !!this.mapHeader(String(c))).length;
+    const headerRowIdx = headerMatchedCount >= 5 ? 0 : -1;
+
+    let existingRowIdx = -1;
+    for (let i = 0; i < rows.length; i++) {
+      if (i === headerRowIdx) continue;
+      const r = rows[i] || [];
+      if (String(r[msgIdx] ?? '').trim() === String(meta.messageId) &&
+          String(r[chatIdx] ?? '').trim() === String(meta.chatId)) {
+        existingRowIdx = i;
+        break;
+      }
+    }
+    if (existingRowIdx >= 0) return `${this.tab}!A${existingRowIdx + 1}:${endCol}${existingRowIdx + 1}`;
 
     const orderId = (order as any).orderId ? String((order as any).orderId).trim() : '';
     if (orderId) {
-      const dupIndex = rows.findIndex((r) => {
+      let dupIndex = -1;
+      for (let i = 0; i < rows.length; i++) {
+        if (i === headerRowIdx) continue;
+        const r = rows[i] || [];
         const status = String(r[statusIdx] ?? '').trim().toUpperCase();
-        if (status === 'VOID' || status === 'CANCELLED') return false;
+        if (status === 'VOID' || status === 'CANCELLED') continue;
         const sheetOrderId = orderIdIdx !== undefined
           ? String(r[orderIdIdx] ?? '').trim().replace(/^'/, '')
           : undefined;
-        if (sheetOrderId && sheetOrderId.toLowerCase() === orderId.toLowerCase()) return true;
-        return this.extractOrderId(r[noteIdx])?.toLowerCase() === orderId.toLowerCase();
-      });
+        if ((sheetOrderId && sheetOrderId.toLowerCase() === orderId.toLowerCase()) ||
+            this.extractOrderId(r[noteIdx])?.toLowerCase() === orderId.toLowerCase()) {
+          dupIndex = i;
+          break;
+        }
+      }
       if (dupIndex >= 0) {
         const ref = `${this.tab}!A${dupIndex + 1}:${endCol}${dupIndex + 1}`;
         return { duplicate: true, ref, reason: `Already appended for ${orderId} (${ref}). Notun row add kori ni.` };
       }
     }
 
-    const range = encodeURIComponent(`${this.tab}!A:${endCol}`);
-    const url = `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
-    const row = this.buildOrderRow(order, meta, layout);
-    const res = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ values: [row] }),
-      signal: AbortSignal.timeout(15000),
-    });
-    const data: any = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      this.logger.warn(`Sheets append failed: ${res.status} ${JSON.stringify(data)}`);
-      throw new Error(`Sheets append failed: ${data?.error?.message || res.status}`);
+    // Deterministic target row = row immediately AFTER the last non-empty row, NEVER row 1 (header).
+    // Avoids Google :append table-detection bugs (which overwrote A1 repeatedly and jumped to M2:AA2).
+    let lastNonEmptyIdx = -1;
+    for (let i = 0; i < rows.length; i++) {
+      if ((rows[i] || []).some((c) => String(c ?? '').trim() !== '')) lastNonEmptyIdx = i;
     }
-    return data?.updates?.updatedRange || true;
+    const targetRow = Math.max(2, lastNonEmptyIdx + 2);
+
+    const row = this.buildOrderRow(order, meta, layout);
+    const ref = await this.writeRow(sheetId, headers, { tab: this.tab, row: targetRow }, row, endCol);
+
+    // Mandatory read-back verification: never report APPENDED unless the exact row landed intact
+    const fresh = await this.readRow(sheetId, headers, { tab: this.tab, row: targetRow }, endCol);
+    const cleanStr = (v: any) => String(v ?? '').trim().replace(/^'/, '');
+    const digits = (v: any) => String(v ?? '').replace(/\D/g, '');
+    const msgIdxResolved = layout.byField.messageId ?? msgIdx;
+    const chatIdxResolved = layout.byField.chatId ?? chatIdx;
+    if (cleanStr(fresh[msgIdxResolved]) !== cleanStr(meta.messageId) ||
+        cleanStr(fresh[chatIdxResolved]) !== cleanStr(meta.chatId)) {
+      throw new Error(`Sheet append verification failed at row ${targetRow} (messageId/chatId mismatch on ${ref})`);
+    }
+    const nameIdx = layout.byField.name;
+    if (nameIdx !== undefined && order.name && cleanStr(fresh[nameIdx]) !== cleanStr(order.name)) {
+      throw new Error(`Sheet append verification failed at row ${targetRow} (name mismatch on ${ref})`);
+    }
+    const phoneIdx = layout.byField.phone;
+    if (phoneIdx !== undefined && order.phone && digits(fresh[phoneIdx]) !== digits(order.phone)) {
+      throw new Error(`Sheet append verification failed at row ${targetRow} (phone mismatch on ${ref})`);
+    }
+    return ref;
   }
 
   async updateRow(range: string, order: ParsedOrder, meta: { status?: string; confidence?: number; editCount?: number; lastEditedAt?: string } = {}): Promise<string> {

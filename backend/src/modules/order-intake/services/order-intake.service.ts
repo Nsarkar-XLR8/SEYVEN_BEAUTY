@@ -12,7 +12,7 @@ import {
 
 const DYNAMIC_INTAKE_HINT = 'Order text copy kore pathan — jekono format (template ba free-form), Bangla/Banglish/English sob chalbe.\nSemantic fields: Name, Phone, Address, Product, Qty, Subtotal, Delivery, Total Payable, Order ID.';
 
-type ActionName = 'confirm' | 'edit' | 'cancel' | 'retry' | 'void' | 'status' | 'help' | 'start';
+type ActionName = 'confirm' | 'edit' | 'cancel' | 'retry' | 'void' | 'status' | 'preview' | 'help' | 'start';
 
 interface ActionRule {
   statuses: string[];
@@ -29,6 +29,7 @@ const ACTION_RULES: Record<ActionName, ActionRule> = {
   retry: { statuses: ['FAILED', 'NEEDS_REVIEW', 'PARSED', 'CONFIRMED'], label: () => '🔄 Retry', hint: 'AI diye order abar porun', commands: ['/retry', 'retry'] },
   void: { statuses: ['APPENDED'], label: () => '⛔ Void', hint: 'Sheet row-ta VOID mark korun', commands: ['void', '/void'] },
   status: { statuses: ['*'], hint: 'Last draft status ar Sheet row dekhen', commands: ['/status', 'status'] },
+  preview: { statuses: ['*'], hint: 'Saved draft-er preview ar button abar pathay (AI call chara)', commands: ['/preview', 'preview'] },
   help: { statuses: ['*'], hint: 'Ei bot-er sob action dekhen', commands: ['/help', 'help'] },
   start: { statuses: ['*'], hint: 'Ei bot-er sob action dekhen', commands: ['/start', 'start'] },
 };
@@ -103,13 +104,19 @@ export class OrderIntakeService {
     return out;
   }
 
-  async handleUpdate(update: any) {
-    if (!this.tg.enabled) return { ok: true, ignored: 'disabled' };
+  async handleUpdate(update: any): Promise<Record<string, any>> {
+    if (!this.tg.enabled) {
+      this.logger.warn('Order-intake ignored update: ORDER_INTAKE_ENABLED is not enabled on this server.');
+      return { ok: true, ignored: 'disabled' };
+    }
 
     const callback = update?.callback_query;
     if (callback) {
       const chatId = callback?.message?.chat?.id;
-      if (!chatId || !this.tg.isAllowedChat(chatId)) return { ok: true, ignored: 'chat_not_allowed' };
+      if (!chatId || !this.tg.isAllowedChat(chatId)) {
+        this.logger.warn(`Order-intake callback ignored: chat_not_allowed (chatId suffix=...${String(chatId ?? '').slice(-4)})`);
+        return { ok: true, ignored: 'chat_not_allowed' };
+      }
       await this.handleCallback(callback).catch((e) => this.logger.warn(`callback error: ${e?.message || e}`));
       return { ok: true };
     }
@@ -117,25 +124,92 @@ export class OrderIntakeService {
     const message = update?.message;
     if (!message) return { ok: true, ignored: 'no_message' };
     const chatId = message?.chat?.id;
-    if (!chatId || !this.tg.isAllowedChat(chatId)) return { ok: true, ignored: 'chat_not_allowed' };
+    if (!chatId || !this.tg.isAllowedChat(chatId)) {
+      this.logger.warn(`Order-intake message ignored: chat_not_allowed (chatId suffix=...${String(chatId ?? '').slice(-4)})`);
+      return { ok: true, ignored: 'chat_not_allowed' };
+    }
 
-    const text = this.normalizeText(message.text || message.caption || '');
-    const hasMedia = (Array.isArray(message.photo) && message.photo.length > 0) || !!message.document?.mime_type?.startsWith('image/');
-    if (hasMedia && !text) {
+    try {
+      const text = this.normalizeText(message.text || message.caption || '');
+      const hasMedia = (Array.isArray(message.photo) && message.photo.length > 0) || !!message.document?.mime_type?.startsWith('image/');
+      if (hasMedia && !text) {
+        await this.tg.sendMessage(chatId,
+          'Text-only mode: screenshot pathano hoy na.\nScreenshot-er text copy kore ei bot-e pathan.\n' + DYNAMIC_INTAKE_HINT,
+          { reply_to_message_id: message.message_id });
+        return { ok: true, ignored: 'text_only_media' };
+      }
+      if (!text) return { ok: true, ignored: 'empty' };
+
+      const isCommand = !!this.resolveCommand(text) || /^\/(status|retry|preview|help|start)\b/i.test(text);
+      if (isCommand || message.reply_to_message || this.getPendingEdit(String(chatId))) {
+        await this.handleTextCommand(message);
+        return { ok: true };
+      }
+
+      return await this.handleMessage(message, update.update_id);
+    } catch (err: any) {
+      return this.handleProcessingError(err, chatId, message.message_id);
+    }
+  }
+
+  private async handleProcessingError(err: any, chatId: string | number, messageId?: string | number) {
+    const reason = String(err?.message || err || 'unknown processing error').slice(0, 300);
+    this.logger.error(`Order-intake processing failed for chat ...${String(chatId).slice(-4)} message=${messageId}: ${reason}`);
+
+    if (messageId !== undefined && messageId !== null) {
+      try {
+        const draft = await this.prisma.orderIntakeDraft.findUnique({
+          where: { chatId_messageId: { chatId: String(chatId), messageId: String(messageId) } } as any,
+        });
+        if (draft && !['APPENDED', 'CANCELLED'].includes(draft.status)) {
+          await this.prisma.orderIntakeDraft.update({
+            where: { id: draft.id },
+            data: { status: 'FAILED' as any, errorMessage: reason },
+          });
+        }
+      } catch (dbErr: any) {
+        this.logger.error(`Order-intake failed to persist FAILED draft state: ${dbErr?.message || dbErr}`);
+      }
+    }
+
+    try {
       await this.tg.sendMessage(chatId,
-        'Text-only mode: screenshot pathano hoy na.\nScreenshot-er text copy kore ei bot-e pathan.\n' + DYNAMIC_INTAKE_HINT,
-        { reply_to_message_id: message.message_id });
-      return { ok: true, ignored: 'text_only_media' };
+        `⚠️ Order process korte ekta error hoyeche (${reason.slice(0, 120)}).\nMessage haray ni — /preview diye saved draft dekhun, ba /retry diye abar chalak korun.`,
+        { ...(messageId !== undefined ? { reply_to_message_id: Number(messageId) || undefined } : {}) });
+    } catch (sendErr: any) {
+      this.logger.error(`Order-intake failed to send error notice to operator: ${sendErr?.message || sendErr}`);
     }
-    if (!text) return { ok: true, ignored: 'empty' };
+    return { ok: false, error: reason };
+  }
 
-    const isCommand = !!this.resolveCommand(text) || /^\/(status|retry|help|start)\b/i.test(text);
-    if (isCommand || message.reply_to_message || this.getPendingEdit(String(chatId))) {
-      await this.handleTextCommand(message);
-      return { ok: true };
+  /** Resends stored preview + action buttons from DB without calling Gemini. */
+  private async sendSavedPreview(draft: any, chatId: string, headerNote?: string): Promise<boolean> {
+    const parsed: ParsedOrder = (draft.finalJson && typeof draft.finalJson === 'object')
+      ? { ...(draft.finalJson as ParsedOrder) }
+      : parseOrderText(draft.rawText || '');
+    if (!Array.isArray(parsed.missing)) finalizeParsed(parsed);
+
+    const notes: string[] = [];
+    if (headerNote) notes.push(headerNote);
+    if (draft.status === 'APPENDED') notes.push('Ei draft already Sheet-e append hoyeche (duplicate add blocked).');
+    else if (draft.status === 'CANCELLED') notes.push('Ei draft cancel kora hoyeche (Sheet-e jabe na).');
+    else if (parsed.missing.length) notes.push('Missing field ache. Reply diye field add korun (example: Phone: 01...) ba Edit button chapun, tarpor CONFIRM.');
+    else notes.push('Sob field pawa geche. Confirm korle Google Sheet e add hobe.');
+
+    const effectiveStatus = draft.status === 'RECEIVED'
+      ? (parsed.missing.length ? 'NEEDS_REVIEW' : 'PARSED')
+      : draft.status;
+    const text = formatOrderPreview(parsed, notes.join('\n'));
+    try {
+      const res: any = await this.tg.sendMessage(chatId, text, {
+        reply_to_message_id: Number(draft.messageId) || undefined,
+        reply_markup: this.previewKeyboard(draft.id, false, effectiveStatus),
+      });
+      return !!(res && res.ok);
+    } catch (e: any) {
+      this.logger.warn(`Order-intake sendSavedPreview failed draft=${draft.id}: ${e?.message || e}`);
+      return false;
     }
-
-    return this.handleMessage(message, update.update_id);
   }
 
   private async handleMessage(message: any, updateId?: number) {
@@ -146,13 +220,27 @@ export class OrderIntakeService {
     if (!text) return { ok: true, ignored: 'empty' };
 
     const existing = await this.prisma.orderIntakeDraft.findUnique({ where: { chatId_messageId: { chatId, messageId } } as any }).catch(() => null);
-    if (existing) return { ok: true, duplicate: true };
+    if (existing) {
+      const previewSent = await this.sendSavedPreview(existing, chatId, 'ℹ️ Ei message er draft agei process hoyeche — draft abar pathano holo:');
+      this.logger.log(`order-intake duplicate message=${messageId} draft=${existing.id} previewResent=${previewSent}`);
+      return { ok: true, duplicate: true, draftId: existing.id, previewSent };
+    }
 
     const recentDuplicate = await this.prisma.orderIntakeDraft.findFirst({
       where: { chatId, rawText: text, createdAt: { gte: new Date(Date.now() - 10 * 60 * 1000) }, status: { notIn: ['CANCELLED', 'FAILED'] as any } },
       orderBy: { createdAt: 'desc' },
     }).catch(() => null);
-    if (recentDuplicate) return { ok: true, duplicate_text: true, draftId: recentDuplicate.id };
+    if (recentDuplicate) {
+      const previewSent = await this.sendSavedPreview(recentDuplicate, chatId, 'ℹ️ Ei order draft agei toiri hoyeche (Sheet-e double entry hobe na):');
+      this.logger.log(`order-intake duplicate_text draft=${recentDuplicate.id} previewResent=${previewSent}`);
+      return { ok: true, duplicate_text: true, draftId: recentDuplicate.id, previewSent };
+    }
+
+    // Pure symbol/dash/emoji lines (., /, ----------) are not orders: skip DB draft & AI cost, give clear hint.
+    if (!/[\p{L}\p{N}]/u.test(text)) {
+      await this.tg.sendMessage(chatId, 'Eta order text na (shudhu symbol/dash dekha jacche). Full order message copy kore pathan (Name, Phone, Address, Product, Total).');
+      return { ok: true, ignored: 'non_order_text' };
+    }
 
     const multi = detectMultipleOrders(text);
     if (multi.isMultiple) {
@@ -170,6 +258,7 @@ export class OrderIntakeService {
       return { ok: true, needsReview: true, multipleOrders: true };
     }
 
+    let isRaceDuplicate = false;
     const draft = await this.prisma.orderIntakeDraft.create({
       data: {
         updateId: updateId ? BigInt(updateId) : undefined,
@@ -179,10 +268,19 @@ export class OrderIntakeService {
         status: 'RECEIVED',
       } as any,
     }).catch(async (e: any) => {
-      if (String(e?.code) === 'P2002') return this.prisma.orderIntakeDraft.findUnique({ where: { chatId_messageId: { chatId, messageId } } as any });
+      if (String(e?.code) === 'P2002') {
+        isRaceDuplicate = true;
+        return this.prisma.orderIntakeDraft.findUnique({ where: { chatId_messageId: { chatId, messageId } } as any });
+      }
       throw e;
     });
-    if (!draft) return { ok: true, duplicate: true };
+    if (!draft || isRaceDuplicate) {
+      if (draft) {
+        const previewSent = await this.sendSavedPreview(draft, chatId, 'ℹ️ Ei message er draft agei process hoyeche — draft abar pathano holo:');
+        return { ok: true, duplicate: true, draftId: draft.id, previewSent };
+      }
+      return { ok: true, duplicate: true };
+    }
 
     const captionParsed = parseOrderText(text);
     const fieldLines = this.fieldLineCount(text);
@@ -222,8 +320,22 @@ export class OrderIntakeService {
     else notes.push('Sob field pawa geche. Confirm korle Google Sheet e add hobe. Change korle Edit button ba reply diye likho (example: Price: 2600).');
 
     const preview = formatOrderPreview(merged, notes.join('\n'));
-    await this.tg.sendMessage(chatId, preview, { reply_to_message_id: message.message_id, reply_markup: this.previewKeyboard(draft.id, false, status) });
-    return { ok: true, status };
+    let sent: any = { ok: false };
+    try {
+      sent = await this.tg.sendMessage(chatId, preview, { reply_to_message_id: message.message_id, reply_markup: this.previewKeyboard(draft.id, false, status) });
+    } catch (e: any) {
+      sent = { ok: false, description: e?.message || 'sendMessage threw' };
+    }
+    if (!sent || !sent.ok) {
+      const desc = String(sent?.description || 'unknown send failure').slice(0, 200);
+      this.logger.error(`Order-intake PREVIEW DELIVERY FAILED draft=${draft.id} status=${status} reason=${desc} — finalJson is saved in DB; operator can send /preview.`);
+      await this.prisma.orderIntakeDraft.update({
+        where: { id: draft.id },
+        data: { errorMessage: `Preview delivery failed — type /preview (${desc})`.slice(0, 500) },
+      }).catch((dbErr: any) => this.logger.error(`Failed to record preview delivery error: ${dbErr?.message || dbErr}`));
+      return { ok: true, status, previewSent: false };
+    }
+    return { ok: true, status, previewSent: true };
   }
 
   private mergeCaptionAndAi(captionParsed: ParsedOrder, ai: any, rawText: string): ParsedOrder {
@@ -405,6 +517,7 @@ export class OrderIntakeService {
   private async applySemanticPatch(existing: ParsedOrder, patchText: string) {
     let rawSet: any = {};
     let unset: string[] = [];
+    let patchAiError: string | null = null;
     try {
       if (typeof (this.gemini as any).extractPatch === 'function') {
         const aiPatch = await (this.gemini as any).extractPatch(patchText);
@@ -413,7 +526,10 @@ export class OrderIntakeService {
           unset = Array.isArray(aiPatch.unset) ? aiPatch.unset.map((x: any) => canonicalFieldKey(String(x))) : [];
         }
       }
-    } catch { /* deterministic fallback below */ }
+    } catch (e: any) {
+      patchAiError = e?.message || 'gemini_patch_error';
+      this.logger.warn(`gemini extractPatch failed, using deterministic edit fallback: ${patchAiError}`);
+    }
     if (Object.keys(rawSet).length === 0 && unset.length === 0) {
       rawSet = this.parseExplicitEdit(patchText);
     }
@@ -606,7 +722,33 @@ export class OrderIntakeService {
       if (!last) { await this.tg.sendMessage(chatId, 'No draft found.'); return; }
       const row = last.sheetRowHash ? `\nSheet Row: ${last.sheetRowHash}` : '';
       const actions = this.allowedActions(last.status).map((a) => ACTION_RULES[a].label ? ACTION_RULES[a].label!(last.status) : a).join(' ');
-      await this.tg.sendMessage(chatId, `Last draft\nID: ${last.id}\nStatus: ${last.status}${row}\nMissing: ${((last.finalJson as any)?.missing || []).join(', ') || 'none'}\nActions: ${actions || 'none'}\nError: ${last.errorMessage || '-'}`);
+      await this.tg.sendMessage(chatId, `Last draft\nID: ${last.id}\nStatus: ${last.status}${row}\nMissing: ${((last.finalJson as any)?.missing || []).join(', ') || 'none'}\nActions: ${actions || 'none'}\nError: ${last.errorMessage || '-'}\n\nPreview abar pathate /preview likho.`);
+      return;
+    }
+
+    if (/^\/preview\b/i.test(text) || lower === 'preview' || command === 'preview') {
+      const arg = text.replace(/^\/preview\b/i, '').replace(/^preview\b/i, '').trim();
+      let draft: any = null;
+      if (arg) {
+        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(arg)) {
+          draft = await this.prisma.orderIntakeDraft.findUnique({ where: { id: arg } } as any).catch(() => null);
+          if (draft && String(draft.chatId) !== chatId) draft = null;
+        } else if (/^[A-Za-z0-9-]{3,36}$/.test(arg)) {
+          draft = await this.prisma.orderIntakeDraft.findFirst({ where: { chatId, id: { startsWith: arg } as any } as any, orderBy: { createdAt: 'desc' } }).catch(() => null);
+          if (draft && String(draft.chatId) !== chatId) draft = null;
+        }
+      }
+      if (!draft && message.reply_to_message?.message_id) {
+        draft = await this.prisma.orderIntakeDraft.findUnique({ where: { chatId_messageId: { chatId, messageId: String(message.reply_to_message.message_id) } } as any }).catch(() => null);
+      }
+      if (!draft && !arg) {
+        draft = await this.prisma.orderIntakeDraft.findFirst({ where: { chatId }, orderBy: { createdAt: 'desc' } }).catch(() => null);
+      }
+      if (!draft) {
+        await this.tg.sendMessage(chatId, 'Draft khuje paini. Order text pathan, ba /preview diye last draft dekho, ba /status dekho.');
+        return;
+      }
+      await this.sendSavedPreview(draft, chatId, 'Preview resend (AI call chara, DB theke):');
       return;
     }
 

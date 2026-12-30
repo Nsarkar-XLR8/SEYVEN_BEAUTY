@@ -1,5 +1,6 @@
 ﻿import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import * as https from 'https';
 
 export interface GeminiOrderItem {
   name?: string;
@@ -108,7 +109,9 @@ export class GeminiOrderExtractorService {
   private readonly logger = new Logger(GeminiOrderExtractorService.name);
   constructor(private readonly config: ConfigService) {}
 
-  private get apiKey() { return this.config.get<string>('ORDER_INTAKE_GEMINI_API_KEY') || ''; }
+  private get apiKey() {
+    return String(this.config.get<string>('ORDER_INTAKE_GEMINI_API_KEY') || process.env.ORDER_INTAKE_GEMINI_API_KEY || '').trim().replace(/^["']|["']$/g, '');
+  }
   private get model() { return this.config.get<string>('ORDER_INTAKE_GEMINI_MODEL') || 'gemini-3.5-flash-lite'; }
 
   private parseJsonText(text: string): any | null {
@@ -171,24 +174,82 @@ export class GeminiOrderExtractorService {
     return this.callGemini(key, body);
   }
 
+  private postGeminiIpv4(model: string, key: string, payload: string, timeoutMs = 45000): Promise<{ status: number; data: any }> {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finishResolve = (v: { status: number; data: any }) => { if (!settled) { settled = true; resolve(v); } };
+      const finishReject = (err: Error) => { if (!settled) { settled = true; reject(err); } };
+      try {
+        const path = `/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`;
+        const buf = Buffer.from(payload, 'utf8');
+        const req = https.request(
+          {
+            hostname: 'generativelanguage.googleapis.com',
+            port: 443,
+            path,
+            method: 'POST',
+            family: 4,
+            headers: { 'Content-Type': 'application/json', 'Content-Length': buf.length },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => {
+              const raw = Buffer.concat(chunks).toString('utf8');
+              let data: any = {};
+              try { data = JSON.parse(raw); } catch { data = {}; }
+              finishResolve({ status: res.statusCode || 0, data });
+            });
+            res.on('error', (err: any) => finishReject(new Error(`ipv4_stream: ${err?.code || err?.message || 'error'}`)));
+          },
+        );
+        req.setTimeout(timeoutMs, () => { const err: any = new Error('ETIMEDOUT'); err.code = 'ETIMEDOUT'; req.destroy(err); });
+        req.on('error', (err: any) => finishReject(new Error(`ipv4_network: ${err?.code || 'ERR'}`)));
+        req.write(buf);
+        req.end();
+      } catch (e: any) {
+        finishReject(new Error(`ipv4_setup: ${e?.code || 'ERR'}`));
+      }
+    });
+  }
+
   private async callGemini(key: string, body: any): Promise<any | null> {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:generateContent?key=${encodeURIComponent(key)}`;
-    let res: Response;
+    const model = this.model;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`;
+    let status = 0;
+    let data: any = {};
+
     try {
-      res = await fetch(url, {
+      const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(45000),
       });
+      status = res.status;
+      data = await res.json().catch(() => ({}));
     } catch (e: any) {
-      const msg = e?.name === 'TimeoutError' || /timeout|abort/i.test(e?.message || '') ? 'gemini_timeout' : `gemini_network: ${e?.message || e}`;
-      this.logger.warn(msg);
-      throw new GeminiExtractError(msg);
+      const isTimeout = e?.name === 'TimeoutError' || /timeout|abort/i.test(e?.message || '');
+      if (isTimeout) {
+        this.logger.warn('gemini_timeout');
+        throw new GeminiExtractError('gemini_timeout');
+      }
+      // Native fetch failed at socket/IPv6 layer -> retry via IPv4 https.request
+      const netCode = e?.cause?.code || e?.code || 'NETWORK_ERR';
+      this.logger.warn(`gemini fetch network error (${netCode}), retrying via IPv4 https`);
+      try {
+        const res2 = await this.postGeminiIpv4(model, key, JSON.stringify(body), 45000);
+        status = res2.status;
+        data = res2.data;
+      } catch (e2: any) {
+        const msg = `gemini_network: ${netCode}/${e2?.message || 'ipv4_failed'}`.slice(0, 180);
+        this.logger.warn(msg);
+        throw new GeminiExtractError(msg);
+      }
     }
-    const data: any = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const code = `gemini_http_${res.status}`;
+
+    if (status < 200 || status >= 300) {
+      const code = `gemini_http_${status}`;
       const detail = String(data?.error?.message || '').slice(0, 200);
       this.logger.warn(`${code}: ${detail}`);
       throw new GeminiExtractError(detail ? `${code}: ${detail}` : code);

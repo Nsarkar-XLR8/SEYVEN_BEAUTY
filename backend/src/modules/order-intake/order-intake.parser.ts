@@ -139,8 +139,10 @@ const CANONICAL_KEYS: Record<string, string> = {
 };
 
 export function canonicalFieldKey(raw: string): string {
+  const compact = String(raw || '').toLowerCase().replace(/\s*\([^)]*\)\s*$/, '').replace(/[\s_-]/g, '');
+  if (CANONICAL_KEYS[compact]) return CANONICAL_KEYS[compact];
   if (CANONICAL_KEYS[raw]) return CANONICAL_KEYS[raw];
-  const key = normalizeKey(raw);
+  const key = normalizeKey(raw).replace(/\s*\([^)]*\)\s*$/, '').trim();
   if (CANONICAL_KEYS[key]) return CANONICAL_KEYS[key];
   if (['items', 'item', 'product list', 'item list'].includes(key)) return 'items';
   for (const [field, aliases] of Object.entries(FIELD_ALIASES)) {
@@ -182,16 +184,29 @@ function parseItemLine(line: string): OrderLineItem | null {
   if (qtyMatch) qty = Number(qtyMatch[1]) || undefined;
 
   let price: number | undefined;
+  let nameSource = body;
   // prefer price after | or at end like "| ?750" / "- 750"
   const pipePrice = body.match(/\|\s*[^\d\s-]{0,3}\s*([\d,]+(?:\.\d+)?)\s*$/i) || body.match(/\|\s*([\d,]+(?:\.\d+)?)\s*$/i);
   if (pipePrice) price = normalizePrice(pipePrice[1]);
+
+  // SEYVEN summary item line: "Product Name (236ml) — 1,650 BDT" / "- 1,650 TK" / "– 750"
+  if (!price) {
+    const dashPrice = body.match(/\s+[—–]\s+([\d,]+(?:\.\d+)?)\s*(?:bdt|tk|taka|\u09F3)?\s*$/i)
+      || body.match(/\s+-\s+([\d,]+(?:\.\d+)?)\s*(?:bdt|tk|taka|\u09F3)\s*$/i)
+      || body.match(/\s+-\s+(?:bdt|tk|taka|\u09F3)\s*([\d,]+(?:\.\d+)?)\s*$/i);
+    if (dashPrice) {
+      price = normalizePrice(dashPrice[1]);
+      nameSource = body.slice(0, dashPrice.index ?? body.length);
+    }
+  }
+
   if (!price) {
     const tailMoney = body.match(/(?:bdt|tk|taka|\u09F3|\$)\s*([\d,]+(?:\.\d+)?)\s*$/i);
     if (tailMoney) price = normalizePrice(tailMoney[1]);
   }
 
   // clean name: remove qty/price fragments
-  let name = body
+  let name = nameSource
     .replace(/\|\s*[^\d\s-]{0,3}\s*[\d,]+(?:\.\d+)?\s*$/i, '')
     .replace(/\|\s*[\d,]+(?:\.\d+)?\s*$/i, '')
     .replace(/\b(?:qty|quantity|pcs|pieces?|units?)\s*[:x\-]?\s*\d{1,4}\b/ig, '')
@@ -246,7 +261,8 @@ export function parseOrderText(text?: string): ParsedOrder {
 
     const lv = isLabeledLine(line) || isLabeledLine(rawLine);
     if (!lv) continue;
-    const { key, value } = lv;
+    const { key: rawKey, value } = lv;
+    const key = rawKey.replace(/\s*\([^)]*\)\s*$/, '').trim() || rawKey;
     if (/^https?:\/\//i.test(value)) continue;
 
     // map known aliases dynamically
@@ -327,8 +343,8 @@ export function parseOrderText(text?: string): ParsedOrder {
     if (pm) out.phone = normalizePhone(pm[0]);
   }
   if (!out.price) {
-    const labeledTotal = searchable.match(/(?:total\s*payable|cod\s*amount|grand\s*total|net\s*payable|amount\s*to\s*collect|payable\s*amount)\s*[:\-]?\s*(?:bdt|tk|taka|\u09F3)?\s*([\d,]+(?:\.\d+)?)/i);
-    if (labeledTotal) out.price = normalizePrice(labeledTotal[1]);
+    const labeledTotal = searchable.match(/(?:total\s*payable|cod\s*amount|grand\s*total|net\s*payable|amount\s*to\s*collect|payable\s*amount)(?:\s*\([^)]*\))?\s*[:\-]?\s*(?:bdt|tk|taka|\u09F3)?\s*([\d,]+(?:\.\d+)?)/i);
+    if (labeledTotal) { out.price = normalizePrice(labeledTotal[1]); out.totalPayable = out.price; }
   }
   if (!out.price) {
     const pm = searchable.match(/(?:\bcod\b|grand\s*total|\btotal\s*(?:amount|bill)?\b|net\s*payable|payable|price|amount)\s*[:\-]?\s*(?:bdt|tk|taka|\u09F3)?\s*([\d,]+(?:\.\d+)?)/i);

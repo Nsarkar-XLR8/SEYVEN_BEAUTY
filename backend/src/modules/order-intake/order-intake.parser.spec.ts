@@ -24,6 +24,57 @@ describe('order-intake.parser (text-only)', () => {
     expect(p.source).toBe('Meta');
   });
 
+  it('parses SEYVEN ORDER SUMMARY format deterministically (dash item prices, parenthetical total label)', () => {
+    const p = parseOrderText([
+      '✨ ORDER SUMMARY — SEYVEN ✨',
+      'Hello Anika Rahman,',
+      '👤 Customer Details:',
+      '• Name: Anika Rahman',
+      '• Phone: 01711-000000',
+      '• Address: House 12, Road 5, Dhanmondi, Dhaka',
+      '🛍️ Ordered Items:',
+      '1. CeraVe Foaming Facial Cleanser (236ml) — 1,650 BDT',
+      '2. SKIN1004 Madagascar Centella Hyalu-Cica Sun Serum (50ml) — 1,350 BDT',
+      '💰 Billing Summary:',
+      '• Subtotal: 3,000 BDT',
+      '• Delivery Charge: 70 BDT',
+      '• Total Payable (Cash on Delivery): 3,070 BDT',
+    ].join('\n'));
+
+    expect(p.missing).toEqual([]);
+    expect(p.confidence).toBe(1);
+    expect(p.name).toBe('Anika Rahman');
+    expect(p.phone).toBe('+8801711000000');
+    expect(p.address).toBe('House 12, Road 5, Dhanmondi, Dhaka');
+    expect(p.price).toBe(3070);
+    expect(p.totalPayable).toBe(3070);
+    expect(p.subtotal).toBe(3000);
+    expect(p.deliveryCharge).toBe(70);
+    expect(p.qty).toBe(2);
+    expect(p.items).toEqual([
+      { name: 'CeraVe Foaming Facial Cleanser (236ml)', qty: 1, price: 1650 },
+      { name: 'SKIN1004 Madagascar Centella Hyalu-Cica Sun Serum (50ml)', qty: 1, price: 1350 },
+    ]);
+    expect(p.product).toBe('CeraVe Foaming Facial Cleanser (236ml), SKIN1004 Madagascar Centella Hyalu-Cica Sun Serum (50ml)');
+  });
+
+  it('handles en-dash and currency-only dash item price variants without polluting item name', () => {
+    const p = parseOrderText([
+      'Name: Tanvir',
+      'Phone: 01712345678',
+      'Address: Mirpur, Dhaka',
+      '1. Skin Care Serum 30ml – 850 TK',
+      '2. Gentle Cleanser - BDT 500',
+      'Total Payable: 1350',
+    ].join('\n'));
+    expect(p.items).toEqual([
+      { name: 'Skin Care Serum 30ml', qty: 1, price: 850 },
+      { name: 'Gentle Cleanser', qty: 1, price: 500 },
+    ]);
+    expect(p.price).toBe(1350);
+    expect(p.missing).toEqual([]);
+  });
+
   it('normalizes every BD phone variant including Bangla digits', () => {
     const variants = ['01712345678', '+8801712345678', '880 1712 345678', '+88 01712-345678', '০১৭১২৩৪৫৬৭৮'];
     for (const v of variants) {

@@ -20,7 +20,15 @@ describe('OrderIntakeService (text-only)', () => {
       orderIntakeDraft: {
         findUnique: jest.fn(async ({ where }: any) => draftStore.find((d) =>
           d.id === where.id || (where.chatId_messageId && d.chatId === where.chatId_messageId.chatId && d.messageId === where.chatId_messageId.messageId)) || null),
-        findFirst: jest.fn(async ({ where }: any) => draftStore.filter((d) => d.chatId === where.chatId).sort((a, b) => b.createdAt - a.createdAt)[0] || null),
+        findFirst: jest.fn(async ({ where }: any) => draftStore.filter((d) => {
+          if (where.chatId !== undefined && d.chatId !== where.chatId) return false;
+          if (where.rawText !== undefined && d.rawText !== where.rawText) return false;
+          if (where.id?.startsWith && !String(d.id).startsWith(where.id.startsWith)) return false;
+          if (where.status?.in && !where.status.in.includes(d.status)) return false;
+          if (where.status?.notIn && where.status.notIn.includes(d.status)) return false;
+          if (where.createdAt?.gte && d.createdAt < where.createdAt.gte.getTime()) return false;
+          return true;
+        }).sort((a, b) => b.createdAt - a.createdAt)[0] || null),
         create: jest.fn(async ({ data }: any) => {
           const d = { id: `draft-${draftStore.length + 1}`, createdAt: Date.now(), ...data };
           draftStore.push(d);
@@ -74,6 +82,27 @@ describe('OrderIntakeService (text-only)', () => {
     expect(draftStore).toHaveLength(0);
   });
 
+  it('ignores symbol/dash-only non-order text without DB draft or Gemini call and sends hint', async () => {
+    for (const junk of ['————————————————————', '.', '/']) {
+      const res = await service.handleUpdate(msg(junk));
+      expect(res.ignored).toBe('non_order_text');
+    }
+    expect(draftStore).toHaveLength(0);
+    expect(gemini.extractFromText).not.toHaveBeenCalled();
+    expect(tg.sendMessage).toHaveBeenCalledTimes(3);
+    expect(tg.sendMessage.mock.calls[0][1]).toContain('Eta order text na');
+  });
+
+  it('marks draft FAILED (never APPENDED) and alerts operator when Sheet write fails verification', async () => {
+    await service.handleUpdate(msg('Name: Rahim\nPhone: 01712345678\nAddress: Dhaka\nProduct: Serum\nPrice: 1450'));
+    sheets.appendOrder.mockRejectedValue(new Error('Sheet append verification failed at row 3 (messageId/chatId mismatch)'));
+    await service.confirmDraft(draftStore[0].id, '100');
+    expect(draftStore[0].status).toBe('FAILED');
+    expect(draftStore[0].errorMessage).toContain('Sheet append verification failed');
+    const lastMsg = tg.sendMessage.mock.calls[tg.sendMessage.mock.calls.length - 1][1];
+    expect(lastMsg).toContain('Sheet append failed');
+  });
+
   it('parses clean template without calling Gemini and sends Confirm preview', async () => {
     const text = 'Name: Rahim\nPhone: 01712345678\nAddress: Dhanmondi, Dhaka\nProduct: Serum\nQty: 2\nPrice: 1450\nSource: Meta';
     await service.handleUpdate(msg(text));
@@ -109,11 +138,128 @@ describe('OrderIntakeService (text-only)', () => {
     expect(gemini.extractFromText).not.toHaveBeenCalled();
   });
 
-  it('dedupes identical text resent', async () => {
+  it('dedupes identical text resent without new DB row and replays existing draft preview (not silent)', async () => {
     const text = 'Name: Rahim\nPhone: 01712345678\nAddress: Dhaka\nProduct: Serum\nPrice: 1000';
     await service.handleUpdate(msg(text));
-    await service.handleUpdate(msg(text, { message_id: 12 }));
+    tg.sendMessage.mockClear();
+    const res = await service.handleUpdate(msg(text, { message_id: 12 }));
     expect(draftStore).toHaveLength(1);
+    expect(res.duplicate_text).toBe(true);
+    expect(res.previewSent).toBe(true);
+    expect(tg.sendMessage).toHaveBeenCalledTimes(1);
+    expect(tg.sendMessage.mock.calls[0][1]).toContain('Ei order draft agei toiri hoyeche');
+    expect(tg.sendMessage.mock.calls[0][1]).toContain('Order Draft');
+    expect(tg.sendMessage.mock.calls[0][2].reply_markup.inline_keyboard.length).toBeGreaterThan(0);
+    expect(sheets.appendOrder).not.toHaveBeenCalled();
+  });
+
+  it('replays preview on duplicate chatId_messageId without creating another draft or calling Gemini again', async () => {
+    gemini.extractFromText.mockResolvedValue({ name: 'Rahim' });
+    const messy = 'Rahim 01712345678 Dhaka Serum 1000';
+    await service.handleUpdate(msg(messy, { message_id: 55 }));
+    gemini.extractFromText.mockClear();
+    tg.sendMessage.mockClear();
+
+    const res = await service.handleUpdate(msg(messy, { message_id: 55 }));
+    expect(res.duplicate).toBe(true);
+    expect(draftStore).toHaveLength(1);
+    expect(gemini.extractFromText).not.toHaveBeenCalled();
+    expect(tg.sendMessage).toHaveBeenCalledTimes(1);
+    expect(tg.sendMessage.mock.calls[0][1]).toContain('draft agei process hoyeche');
+  });
+
+  it('keeps PARSED draft and finalJson safe when preview sendMessage fails, and /preview recovers without Gemini', async () => {
+    tg.sendMessage.mockResolvedValueOnce({ ok: false, description: 'fetch failed' });
+    const text = 'Name: Rahim\nPhone: 01712345678\nAddress: Dhaka\nProduct: Serum\nPrice: 1000';
+    const res = await service.handleUpdate(msg(text));
+    expect(res.previewSent).toBe(false);
+    expect(draftStore).toHaveLength(1);
+    expect(draftStore[0].status).toBe('PARSED');
+    expect(draftStore[0].finalJson.price).toBe(1000);
+    expect(draftStore[0].errorMessage).toContain('Preview delivery failed');
+
+    tg.sendMessage.mockClear();
+    gemini.extractFromText.mockClear();
+    await service.handleUpdate(msg('/preview', { message_id: 12 }));
+    expect(gemini.extractFromText).not.toHaveBeenCalled();
+    expect(tg.sendMessage).toHaveBeenCalledTimes(1);
+    expect(tg.sendMessage.mock.calls[0][1]).toContain('Order Draft');
+    expect(tg.sendMessage.mock.calls[0][1]).toContain('1000');
+    expect(tg.sendMessage.mock.calls[0][2].reply_markup.inline_keyboard.length).toBeGreaterThan(0);
+    expect(sheets.appendOrder).not.toHaveBeenCalled();
+  });
+
+  it('/preview <draftId> resends specific draft preview from DB without Gemini', async () => {
+    await service.handleUpdate(msg('Name: First Buyer\nPhone: 01712345678\nAddress: Dhaka\nProduct: Serum\nPrice: 900'));
+    const firstId = draftStore[0].id; // draft-1
+    await service.handleUpdate(msg('Name: Second Buyer\nPhone: 01812345678\nAddress: Mirpur\nProduct: Cream\nPrice: 700', { message_id: 11 }));
+    gemini.extractFromText.mockClear();
+    tg.sendMessage.mockClear();
+
+    await service.handleUpdate(msg(`/preview ${firstId}`, { message_id: 12 }));
+    expect(gemini.extractFromText).not.toHaveBeenCalled();
+    expect(tg.sendMessage).toHaveBeenCalledTimes(1);
+    expect(tg.sendMessage.mock.calls[0][1]).toContain('First Buyer');
+    expect(tg.sendMessage.mock.calls[0][1]).not.toContain('Second Buyer');
+  });
+
+  it('marks draft FAILED with errorMessage and notifies operator when processing throws unexpectedly', async () => {
+    prisma.orderIntakeDraft.update.mockRejectedValueOnce(new Error('Simulated DB connection lost'));
+    const res = await service.handleUpdate(msg('Name: Rahim\nPhone: 01712345678\nAddress: Dhaka\nProduct: Serum\nPrice: 1000'));
+    expect(res.ok).toBe(false);
+    expect(draftStore[0].status).toBe('FAILED');
+    expect(draftStore[0].errorMessage).toContain('Simulated DB connection lost');
+    const lastMsg = tg.sendMessage.mock.calls[tg.sendMessage.mock.calls.length - 1][1];
+    expect(lastMsg).toContain('Order process korte ekta error hoyeche');
+  });
+
+  it('never sends Telegram replies to unauthorized chats when chat_not_allowed', async () => {
+    const res = await service.handleUpdate({ update_id: 9, message: { chat: { id: 999888 }, message_id: 1, text: 'Name: Hacker\nPhone: 01712345678' } });
+    expect(res.ignored).toBe('chat_not_allowed');
+    expect(tg.sendMessage).not.toHaveBeenCalled();
+    expect(draftStore).toHaveLength(0);
+  });
+
+  it('parses SEYVEN ORDER SUMMARY deterministically without Gemini and confirms ONLY to Google Sheet (mocked)', async () => {
+    const seyvenOrder = [
+      '✨ ORDER SUMMARY — SEYVEN ✨',
+      '',
+      'Hello Anika Rahman,',
+      'Thank you for shopping with us! Your order has been confirmed.',
+      '',
+      '👤 Customer Details:',
+      '• Name: Anika Rahman',
+      '• Phone: 01711-000000',
+      '• Address: House 12, Road 5, Dhanmondi, Dhaka',
+      '',
+      '🛍️ Ordered Items:',
+      '1. CeraVe Foaming Facial Cleanser (236ml) — 1,650 BDT',
+      '2. SKIN1004 Madagascar Centella Hyalu-Cica Sun Serum (50ml) — 1,350 BDT',
+      '',
+      '💰 Billing Summary:',
+      '• Subtotal: 3,000 BDT',
+      '• Delivery Charge: 70 BDT',
+      '• Total Payable (Cash on Delivery): 3,070 BDT',
+    ].join('\n');
+
+    await service.handleUpdate(msg(seyvenOrder, { message_id: 89 }));
+    expect(gemini.extractFromText).not.toHaveBeenCalled();
+    expect(draftStore[0].status).toBe('PARSED');
+    expect(draftStore[0].finalJson.price).toBe(3070);
+    expect(draftStore[0].finalJson.subtotal).toBe(3000);
+    expect(draftStore[0].finalJson.deliveryCharge).toBe(70);
+    expect(draftStore[0].finalJson.missing).toEqual([]);
+    expect(draftStore[0].finalJson.items).toEqual([
+      { name: 'CeraVe Foaming Facial Cleanser (236ml)', qty: 1, price: 1650 },
+      { name: 'SKIN1004 Madagascar Centella Hyalu-Cica Sun Serum (50ml)', qty: 1, price: 1350 },
+    ]);
+    expect(tg.sendMessage.mock.calls[0][1]).toContain('Anika Rahman');
+
+    await service.handleUpdate({ callback_query: { id: 'cb-seyven', data: `confirm:${draftStore[0].id}`, message: { chat: { id: 100 }, message_id: 90 } } });
+    expect(sheets.appendOrder).toHaveBeenCalledTimes(1);
+    expect(draftStore[0].status).toBe('APPENDED');
+    // Never touches Orders DB table (Prisma mock has ONLY orderIntakeDraft — any access would throw)
+    expect(Object.keys(prisma)).toEqual(['orderIntakeDraft']);
   });
 
   it('blocks confirm when required fields missing', async () => {
@@ -320,18 +466,26 @@ describe('OrderIntakeService (text-only)', () => {
 });
 
 describe('GoogleSheetsService cell sanitization', () => {
-  it('guards formula injection and preserves +phone as sheet text', async () => {
+  it('guards formula injection and preserves +phone as sheet text (verified row write)', async () => {
     const config = makeConfig({
       ORDER_INTAKE_GOOGLE_SHEET_ID: 'sheet1',
       ORDER_INTAKE_GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({ client_email: 'a@b.com', private_key: 'key' }),
     });
     const sheets = new GoogleSheetsService(config as any);
     jest.spyOn(sheets as any, 'getAccessToken').mockResolvedValue('token');
-    const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue({
-      ok: true,
-      json: async () => ({ updates: { updatedRange: 'ORDERS!A2:O2' } }),
-    } as any);
-    await sheets.appendOrder({
+    let writtenRow: any[] = [];
+    const fetchMock = jest.spyOn(global, 'fetch').mockImplementation((async (url: any, init: any) => {
+      const method = String(init?.method || 'GET').toUpperCase();
+      if (method === 'PUT') {
+        writtenRow = JSON.parse(String(init.body)).values[0];
+        return { ok: true, json: async () => ({ updatedRange: 'ORDERS!A2:O2' }) };
+      }
+      if (/A2:O2$/i.test(decodeURIComponent(String(url)))) {
+        return { ok: true, json: async () => ({ values: [writtenRow] }) };
+      }
+      return { ok: true, json: async () => ({ values: [] }) };
+    }) as any);
+    const ref = await sheets.appendOrder({
       name: '=CMD|"/c calc"!A0',
       phone: '+8801712345678',
       address: 'Line1\nLine2',
@@ -348,9 +502,11 @@ describe('GoogleSheetsService cell sanitization', () => {
       missing: [],
       confidence: 1,
     }, { messageId: '10', chatId: '-100123', status: 'CONFIRMED', confidence: 1 });
-    const postCall = fetchMock.mock.calls.find((c: any) => String(c?.[1]?.method || '').toUpperCase() === 'POST' && String(c?.[0] || '').includes(':append'));
-    const body = JSON.parse(String((postCall?.[1] as any)?.body));
+    expect(ref).toBe('ORDERS!A2:O2');
+    const putCall = fetchMock.mock.calls.find((c: any) => String(c?.[1]?.method || '').toUpperCase() === 'PUT');
+    const body = JSON.parse(String((putCall?.[1] as any)?.body));
     const row = body.values[0];
+    expect(String(decodeURIComponent(String(putCall?.[0])))).toContain('ORDERS!A2:O2');
     expect(row[4]).toBe("'=CMD|\"/c calc\"!A0");
     expect(row[5]).toBe("'+8801712345678");
     expect(row[6]).toBe('Line1, Line2');
@@ -360,6 +516,62 @@ describe('GoogleSheetsService cell sanitization', () => {
     expect(row[11]).toContain('Delivery: 120');
     expect(row[11]).toContain('Subtotal: 2400');
     expect(row[11]).toContain('Total Payable: 2520');
+    expect(fetchMock.mock.calls.some((c: any) => String(c?.[0] || '').includes(':append'))).toBe(false);
+    fetchMock.mockRestore();
+  });
+
+  it('appends to exact next row after last data row (never header row 1) and throws on read-back mismatch', async () => {
+    const config = makeConfig({
+      ORDER_INTAKE_GOOGLE_SHEET_ID: 'sheet1',
+      ORDER_INTAKE_GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({ client_email: 'a@b.com', private_key: 'key' }),
+    });
+    const sheets = new GoogleSheetsService(config as any);
+    jest.spyOn(sheets as any, 'getAccessToken').mockResolvedValue('token');
+    const headerRow = ['Timestamp', 'Source', 'Message ID', 'Chat ID', 'Name', 'Phone', 'Address', 'Product', 'Qty', 'Price', 'Payment', 'Note', 'Confidence', 'Status', 'Raw Text'];
+    const row2 = ['2026-12-28', 'Meta', '85', '1471986179', 'Mim', '8801752434621', 'Bogura', 'Face Wash', 1, 770, 'COD', '', 1, 'VOID', 'raw'];
+    let storedNew: any[] = [];
+    let corruptReadBack = false;
+    let putUrl = '';
+    const fetchMock = jest.spyOn(global, 'fetch').mockImplementation((async (url: any, init: any) => {
+      const method = String(init?.method || 'GET').toUpperCase();
+      const decoded = decodeURIComponent(String(url));
+      if (method === 'PUT') {
+        putUrl = decoded;
+        storedNew = JSON.parse(String(init.body)).values[0];
+        return { ok: true, json: async () => ({}) };
+      }
+      if (/A3:O3$/i.test(decoded)) {
+        const rowOut = corruptReadBack ? ['wrong'] : storedNew;
+        return { ok: true, json: async () => ({ values: [rowOut] }) };
+      }
+      return { ok: true, json: async () => ({ values: [headerRow, row2] }) };
+    }) as any);
+
+    const order = { name: 'Anika', phone: '+8801711000000', address: 'Dhanmondi', product: 'CeraVe', qty: 1, price: 3070, missing: [], confidence: 1 };
+    const ref = await sheets.appendOrder(order as any, { messageId: '89', chatId: '1471986179', status: 'CONFIRMED', confidence: 1 });
+    expect(putUrl).toContain('ORDERS!A3:O3');
+    expect(ref).toBe('ORDERS!A3:O3');
+
+    corruptReadBack = true;
+    await expect(sheets.appendOrder({ ...order }, { messageId: '90', chatId: '1471986179', status: 'CONFIRMED', confidence: 1 }))
+      .rejects.toThrow(/Sheet append verification failed/);
+    fetchMock.mockRestore();
+  });
+
+  it('falls back to IPv4 https helper when Google fetch throws network error', async () => {
+    const config = makeConfig({
+      ORDER_INTAKE_GOOGLE_SHEET_ID: 'sheet1',
+      ORDER_INTAKE_GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({ client_email: 'a@b.com', private_key: 'key' }),
+    });
+    const sheets = new GoogleSheetsService(config as any);
+    jest.spyOn(sheets as any, 'getAccessToken').mockResolvedValue('token');
+    const ipv4Spy = jest.spyOn(sheets as any, 'httpJsonIpv4').mockResolvedValue({ ok: true, status: 200, data: { values: [] } });
+    const fetchMock = jest.spyOn(global, 'fetch').mockRejectedValue(new TypeError('fetch failed'));
+    const out = await (sheets as any).readSheet('sheet1', { Authorization: 'Bearer token' });
+    expect(out).toEqual([]);
+    expect(ipv4Spy).toHaveBeenCalledTimes(1);
+    expect(String(ipv4Spy.mock.calls[0][0])).toContain('sheets.googleapis.com');
+    expect(ipv4Spy.mock.calls[0][1]).toBe('GET');
     fetchMock.mockRestore();
   });
 

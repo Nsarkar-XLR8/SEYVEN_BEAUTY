@@ -22,7 +22,7 @@ describe('GeminiOrderExtractorService', () => {
     const body = JSON.parse(String(fetchMock.mock.calls[0][1].body));
     expect(body.generationConfig.responseMimeType).toBe('application/json');
     expect(body.generationConfig.thinkingConfig).toEqual({ thinkingBudget: 0 });
-    expect(body.contents[0].parts[0].text).toContain('Return ONLY a single valid JSON object');
+    expect(body.contents[0].parts[0].text).toContain('Return ONLY one valid JSON object');
   });
 
   it('extracts JSON block when Gemini adds extra prose', async () => {

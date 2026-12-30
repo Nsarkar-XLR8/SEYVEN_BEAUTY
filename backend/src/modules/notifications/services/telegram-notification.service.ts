@@ -30,19 +30,32 @@ export interface TelegramOrderPayload {
 export class TelegramNotificationService {
   private readonly logger = new Logger(TelegramNotificationService.name);
 
+  private static readonly MAX_NETWORK_ATTEMPTS = 2;
+  private static readonly REQUEST_TIMEOUT_MS = 12000;
+
   constructor(private readonly configService: ConfigService) {}
 
+  /**
+   * Strips accidental surrounding quotes/whitespace from env values without
+   * touching any other env variable (notification bot stays isolated from intake bot).
+   */
+  private cleanEnvValue(raw?: string | null): string | undefined {
+    if (!raw) return undefined;
+    const cleaned = String(raw).trim().replace(/^['"]+|['"]+$/g, '').trim();
+    return cleaned.length > 0 ? cleaned : undefined;
+  }
+
   private get botToken(): string | undefined {
-    return (
+    return this.cleanEnvValue(
       this.configService.get<string>('TELEGRAM_BOT_TOKEN') ||
-      process.env.TELEGRAM_BOT_TOKEN
+        process.env.TELEGRAM_BOT_TOKEN,
     );
   }
 
   private get chatId(): string | undefined {
-    return (
+    return this.cleanEnvValue(
       this.configService.get<string>('TELEGRAM_CHAT_ID') ||
-      process.env.TELEGRAM_CHAT_ID
+        process.env.TELEGRAM_CHAT_ID,
     );
   }
 
@@ -63,8 +76,8 @@ export class TelegramNotificationService {
     const chat = this.chatId;
 
     if (!token || !chat) {
-      this.logger.debug(
-        '[TelegramNotificationService] Bot token or chat ID not configured. Skipping alert.',
+      this.logger.warn(
+        '[TelegramNotificationService] Bot token (TELEGRAM_BOT_TOKEN) or chat ID (TELEGRAM_CHAT_ID) not configured. Skipping alert.',
       );
       return false;
     }
@@ -124,44 +137,138 @@ export class TelegramNotificationService {
   }
 
   /**
-   * HTTP request to Telegram Bot API sendMessage endpoint using native fetch.
+   * HTTP request to Telegram Bot API sendMessage endpoint using Node https.request
+   * with forced IPv4 (family: 4). Avoids Node native fetch/undici IPv6/socket failures
+   * ("fetch failed") observed on Render containers when api.telegram.org resolves to IPv6.
    */
   private async dispatchTelegramMessage(
     token: string,
     chatId: string,
     htmlText: string,
   ): Promise<boolean> {
-    try {
-      const payload = JSON.stringify({
-        chat_id: chatId,
-        text: htmlText,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-      });
+    const cleanToken = this.cleanEnvValue(token);
+    const cleanChatId = this.cleanEnvValue(chatId);
 
-      const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: payload,
-        signal: AbortSignal.timeout(15000),
-      });
+    if (!cleanToken || !cleanChatId) {
+      this.logger.warn(
+        '[TelegramNotificationService] Invalid empty bot token or chat ID after cleaning. Skipping alert.',
+      );
+      return false;
+    }
 
-      const data = await response.json().catch(() => null);
+    const payload = JSON.stringify({
+      chat_id: cleanChatId,
+      text: htmlText,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    });
 
-      if (response.ok && data?.ok) {
-        this.logger.log(`[TelegramNotificationService] 🔔 Order alert successfully sent to Telegram chat ${chatId}`);
-        return true;
+    for (let attempt = 1; attempt <= TelegramNotificationService.MAX_NETWORK_ATTEMPTS; attempt++) {
+      const result = await this.postToTelegram(cleanToken, payload);
+
+      if (result.networkOk) {
+        if (result.httpStatus >= 200 && result.httpStatus < 300 && result.data?.ok) {
+          this.logger.log(`[TelegramNotificationService] 🔔 Order alert successfully sent to Telegram chat ${cleanChatId}`);
+          return true;
+        }
+
+        this.logger.warn(
+          `[TelegramNotificationService] Telegram API error (${result.httpStatus}): ${JSON.stringify(result.data || {})}`,
+        );
+        return false;
       }
 
       this.logger.warn(
-        `[TelegramNotificationService] Telegram API error (${response.status}): ${JSON.stringify(data || {})}`,
+        `[TelegramNotificationService] Network error dispatching Telegram alert (attempt ${attempt}/${TelegramNotificationService.MAX_NETWORK_ATTEMPTS}): ${result.errorDetail}`,
       );
-      return false;
-    } catch (err: any) {
-      this.logger.warn(`[TelegramNotificationService] Network error dispatching Telegram alert: ${err.message}`);
-      return false;
+
+      if (attempt < TelegramNotificationService.MAX_NETWORK_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
     }
+
+    return false;
+  }
+
+  private postToTelegram(
+    token: string,
+    payload: string,
+  ): Promise<{ networkOk: boolean; httpStatus: number; data: any; errorDetail?: string }> {
+    return new Promise((resolve) => {
+      const bodyBuffer = Buffer.from(payload, 'utf8');
+      let settled = false;
+      const finish = (result: { networkOk: boolean; httpStatus: number; data: any; errorDetail?: string }) => {
+        if (!settled) {
+          settled = true;
+          resolve(result);
+        }
+      };
+
+      const formatErr = (err: any): string => {
+        const cause = err?.cause;
+        const causeCode = cause?.code ? ` (cause: ${cause.code})` : '';
+        const code = err?.code ? `${err.code} ` : '';
+        return `${code}${err?.message || String(err)}${causeCode}`.trim();
+      };
+
+      const req = https.request(
+        {
+          hostname: 'api.telegram.org',
+          port: 443,
+          path: `/bot${token}/sendMessage`,
+          method: 'POST',
+          family: 4,
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': bodyBuffer.length,
+          },
+          timeout: TelegramNotificationService.REQUEST_TIMEOUT_MS,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk) => {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          });
+          res.on('end', () => {
+            const rawBody = Buffer.concat(chunks).toString('utf8');
+            let data: any = null;
+            try {
+              data = JSON.parse(rawBody);
+            } catch {
+              data = { raw: rawBody.slice(0, 300) };
+            }
+            finish({
+              networkOk: true,
+              httpStatus: res.statusCode || 0,
+              data,
+            });
+          });
+          res.on('error', (err: any) => {
+            finish({
+              networkOk: false,
+              httpStatus: res.statusCode || 0,
+              data: null,
+              errorDetail: formatErr(err),
+            });
+          });
+        },
+      );
+
+      req.on('timeout', () => {
+        req.destroy(new Error(`Telegram request timed out after ${TelegramNotificationService.REQUEST_TIMEOUT_MS}ms`));
+      });
+
+      req.on('error', (err: any) => {
+        finish({
+          networkOk: false,
+          httpStatus: 0,
+          data: null,
+          errorDetail: formatErr(err),
+        });
+      });
+
+      req.write(bodyBuffer);
+      req.end();
+    });
   }
 }

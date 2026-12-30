@@ -124,20 +124,43 @@ export class OrderNotificationProcessor extends WorkerHost {
           failedAt: new Date().toISOString(),
         });
 
-        // 2. Persist audit trail in PostgreSQL
-        await this.prisma.systemAuditLog.create({
-          data: {
-            id: uuidv4(),
-            action: 'NOTIFICATION_DLQ_ENQUEUE',
-            entityType: 'ORDER',
-            entityId: job.data.orderNumber,
-            metadata: {
-              error: error.message,
-              attempts: job.attemptsMade,
-              orderData: job.data,
+        // 2. Best-effort PostgreSQL audit trail using real OrderAuditLog model.
+        // (Previously referenced non-existent prisma.systemAuditLog, which threw synchronously
+        // outside any promise .catch and caused "Cannot read properties of undefined (reading 'create')".)
+        try {
+          const orderRef = await this.prisma.order.findFirst({
+            where: {
+              OR: [
+                ...(job.data.orderNumber ? [{ orderNumber: job.data.orderNumber }] : []),
+                ...(job.data.id ? [{ id: job.data.id }] : []),
+              ],
             },
-          },
-        }).catch((dbErr: any) => this.logger.warn(`Could not persist DLQ audit: ${dbErr?.message || dbErr}`));
+            select: { id: true, status: true },
+          });
+
+          if (orderRef) {
+            await this.prisma.orderAuditLog.create({
+              data: {
+                id: uuidv4(),
+                orderId: orderRef.id,
+                action: 'NOTIFICATION_DLQ',
+                previousStatus: orderRef.status,
+                newStatus: orderRef.status,
+                reason: `Notification DLQ: ${String(error.message || '').slice(0, 300)}`,
+                metadata: {
+                  attempts: job.attemptsMade,
+                  originalJobId: job.id ?? null,
+                  channels: {
+                    email: Boolean(job.data._emailSent),
+                    telegram: Boolean(job.data._telegramSent),
+                  },
+                },
+              },
+            });
+          }
+        } catch (dbErr: any) {
+          this.logger.warn(`Could not persist DLQ order audit log (Redis DLQ already saved): ${dbErr?.message || dbErr}`);
+        }
 
         this.logger.log(`📌 [DLQ Safely Committed] Order #${job.data.orderNumber} recorded to DLQ for staff review.`);
       } catch (dlqErr: any) {

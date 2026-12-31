@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+﻿import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../common/database/prisma.service';
@@ -275,7 +275,7 @@ export class AuthService {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       include: {
-        addresses: true,
+        addresses: { orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }] },
         loyaltyAccount: true,
       },
     });
@@ -294,6 +294,130 @@ export class AuthService {
       loyalty: user.loyaltyAccount,
       createdAt: user.createdAt,
     };
+  }
+
+  async updateProfile(userId: string, dto: { fullName?: string; email?: string }) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    if (!user) throw new NotFoundException('User profile not found');
+
+    const data: any = {};
+    if (dto.fullName !== undefined) {
+      const cleanName = (dto.fullName || '').trim().replace(/\s+/g, ' ');
+      if (cleanName.length < 2) throw new BadRequestException('Please enter your full name (at least 2 characters).');
+      data.fullName = cleanName;
+    }
+    if (dto.email !== undefined) {
+      const normalizedEmail = EmailUtils.validateAndNormalize((dto.email || '').trim());
+      const existing = await this.prisma.user.findFirst({ where: { email: normalizedEmail, NOT: { id: userId } } });
+      if (existing) throw new BadRequestException('An account with this email address already exists.');
+      data.email = normalizedEmail;
+    }
+    if (Object.keys(data).length === 0) return this.getProfile(userId);
+
+    await this.prisma.user.update({ where: { id: userId }, data });
+    return this.getProfile(userId);
+  }
+
+  async changePassword(userId: string, dto: { currentPassword: string; newPassword: string }) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    if (!user) throw new NotFoundException('User profile not found');
+    if (!user.passwordHash) throw new BadRequestException('Password login is not enabled for this account.');
+
+    const current = (dto.currentPassword || '').trim();
+    const next = (dto.newPassword || '').trim();
+    if (!current) throw new BadRequestException('Current password is required.');
+    if (next.length < 6) throw new BadRequestException('New password must be at least 6 characters long.');
+    if (next === '123456' || next === 'password') throw new BadRequestException('Please choose a stronger password.');
+    const ok = await bcrypt.compare(current, user.passwordHash);
+    if (!ok) throw new BadRequestException('Current password is incorrect.');
+    if (current === next) throw new BadRequestException('New password must be different from current password.');
+
+    const passwordHash = await bcrypt.hash(next, 10);
+    await this.prisma.user.update({ where: { id: userId }, data: { passwordHash } });
+    return { success: true, message: 'Password updated successfully.' };
+  }
+
+  async listAddresses(userId: string) {
+    await this.ensureUser(userId);
+    return this.prisma.userAddress.findMany({ where: { userId }, orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }] });
+  }
+
+  async createAddress(userId: string, dto: any) {
+    await this.ensureUser(userId);
+    const payload = this.normalizeAddressInput(dto);
+    return this.prisma.$transaction(async (tx) => {
+      const count = await tx.userAddress.count({ where: { userId } });
+      const makeDefault = dto.isDefault === true || count === 0;
+      if (makeDefault) await tx.userAddress.updateMany({ where: { userId }, data: { isDefault: false } });
+      return tx.userAddress.create({ data: { userId, ...payload, isDefault: makeDefault } });
+    });
+  }
+
+  async updateAddress(userId: string, addressId: string, dto: any) {
+    await this.ensureUser(userId);
+    const existing = await this.prisma.userAddress.findFirst({ where: { id: addressId, userId } });
+    if (!existing) throw new NotFoundException('Address not found.');
+    const payload = this.normalizeAddressInput({ ...existing, ...dto }, true);
+    return this.prisma.$transaction(async (tx) => {
+      if (dto.isDefault === true) await tx.userAddress.updateMany({ where: { userId }, data: { isDefault: false } });
+      return tx.userAddress.update({ where: { id: existing.id }, data: { ...payload, ...(dto.isDefault !== undefined ? { isDefault: !!dto.isDefault } : {}) } });
+    });
+  }
+
+  async deleteAddress(userId: string, addressId: string) {
+    await this.ensureUser(userId);
+    const existing = await this.prisma.userAddress.findFirst({ where: { id: addressId, userId } });
+    if (!existing) throw new NotFoundException('Address not found.');
+    await this.prisma.$transaction(async (tx) => {
+      await tx.userAddress.delete({ where: { id: existing.id } });
+      if (existing.isDefault) {
+        const next = await tx.userAddress.findFirst({ where: { userId }, orderBy: { createdAt: 'desc' } });
+        if (next) await tx.userAddress.update({ where: { id: next.id }, data: { isDefault: true } });
+      }
+    });
+    return { success: true };
+  }
+
+  async setDefaultAddress(userId: string, addressId: string) {
+    await this.ensureUser(userId);
+    const existing = await this.prisma.userAddress.findFirst({ where: { id: addressId, userId } });
+    if (!existing) throw new NotFoundException('Address not found.');
+    await this.prisma.$transaction(async (tx) => {
+      await tx.userAddress.updateMany({ where: { userId }, data: { isDefault: false } });
+      await tx.userAddress.update({ where: { id: existing.id }, data: { isDefault: true } });
+    });
+    return { success: true };
+  }
+
+  private async ensureUser(userId: string) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true } });
+    if (!user) throw new NotFoundException('User profile not found');
+    return user;
+  }
+
+  private normalizeAddressInput(dto: any, partial = false) {
+    const district = (dto.district || '').toString().trim();
+    const streetAddress = (dto.streetAddress || '').toString().trim();
+    const thanaArea = (dto.thanaArea || '').toString().trim() || district || 'Dhaka';
+    const division = (dto.division || '').toString().trim() || (district.toLowerCase().includes('dhaka') ? 'Dhaka' : 'Bangladesh');
+    const landmark = (dto.landmark || '').toString().trim() || null;
+    const courierZoneId = Number(dto.courierZoneId) || (district.toLowerCase().includes('dhaka') ? 1 : 2);
+
+    if (!partial || dto.district !== undefined) {
+      if (!district) throw new BadRequestException('District is required.');
+    }
+    if (!partial || dto.streetAddress !== undefined) {
+      if (streetAddress.length < 5) throw new BadRequestException('Please provide a full delivery address.');
+    }
+
+    const data: any = {};
+    if (!partial || dto.district !== undefined) data.district = district;
+    if (!partial || dto.streetAddress !== undefined) data.streetAddress = streetAddress;
+    if (!partial || dto.thanaArea !== undefined) data.thanaArea = thanaArea;
+    if (!partial || dto.division !== undefined) data.division = division;
+    if (!partial || dto.landmark !== undefined) data.landmark = landmark;
+    if (!partial || dto.courierZoneId !== undefined) data.courierZoneId = courierZoneId;
+    return data;
   }
 
   /**
@@ -433,5 +557,7 @@ export class AuthService {
     };
   }
 }
+
+
 
 

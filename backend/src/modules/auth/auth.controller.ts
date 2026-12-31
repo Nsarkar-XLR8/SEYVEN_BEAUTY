@@ -1,8 +1,19 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
-import { UserRole } from '@prisma/client';
 import { AuthService } from './auth.service';
-import { ForgotPasswordDto, LoginDto, RefreshTokenDto, RegisterDto, ResetPasswordDto, SendOtpDto, VerifyOtpDto } from './dto/otp.dto';
+import {
+  ChangePasswordDto,
+  CreateAddressDto,
+  ForgotPasswordDto,
+  LoginDto,
+  RefreshTokenDto,
+  RegisterDto,
+  ResetPasswordDto,
+  SendOtpDto,
+  UpdateAddressDto,
+  UpdateProfileDto,
+  VerifyOtpDto,
+} from './dto/otp.dto';
 import { JwtAuthGuard, AuthenticatedRequest } from './guards/jwt-auth.guard';
 import { RolesGuard } from './guards/roles.guard';
 import { Roles } from './decorators/roles.decorator';
@@ -92,6 +103,67 @@ export class AuthController {
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   getProfile(@CurrentUser() user: { userId: string }) {
     return this.authService.getProfile(user.userId);
+  }
+
+  @Patch('profile')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: 'Update customer profile (name, email)' })
+  updateProfile(@CurrentUser() user: { userId: string }, @Body() dto: UpdateProfileDto) {
+    return this.authService.updateProfile(user.userId, dto);
+  }
+
+  @Post('change-password')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Change authenticated customer password' })
+  changePassword(@CurrentUser() user: { userId: string }, @Body() dto: ChangePasswordDto) {
+    return this.authService.changePassword(user.userId, dto);
+  }
+
+  @Get('addresses')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: 'List saved delivery addresses' })
+  listAddresses(@CurrentUser() user: { userId: string }) {
+    return this.authService.listAddresses(user.userId);
+  }
+
+  @Post('addresses')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: 'Create a saved delivery address' })
+  createAddress(@CurrentUser() user: { userId: string }, @Body() dto: CreateAddressDto) {
+    return this.authService.createAddress(user.userId, dto);
+  }
+
+  @Patch('addresses/:id')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: 'Update a saved delivery address' })
+  updateAddress(
+    @CurrentUser() user: { userId: string },
+    @Param('id') id: string,
+    @Body() dto: UpdateAddressDto,
+  ) {
+    return this.authService.updateAddress(user.userId, id, dto);
+  }
+
+  @Patch('addresses/:id/default')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: 'Mark an address as default' })
+  setDefaultAddress(@CurrentUser() user: { userId: string }, @Param('id') id: string) {
+    return this.authService.setDefaultAddress(user.userId, id);
+  }
+
+  @Delete('addresses/:id')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: 'Delete a saved delivery address' })
+  deleteAddress(@CurrentUser() user: { userId: string }, @Param('id') id: string) {
+    return this.authService.deleteAddress(user.userId, id);
   }
 }
 

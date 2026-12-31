@@ -1,4 +1,4 @@
-import { IsNotEmpty, IsString, Length, Matches, IsEmail } from 'class-validator';
+import { IsBoolean, IsEmail, IsInt, IsNotEmpty, IsOptional, IsString, Length, Matches, Max, Min } from 'class-validator';
 
 export class SendOtpDto {
   @IsNotEmpty()
@@ -81,4 +81,92 @@ export class ResetPasswordDto {
   @IsString()
   @Length(6, 50, { message: 'New password must be at least 6 characters long' })
   newPassword!: string;
+}
+
+export class UpdateProfileDto {
+  @IsOptional()
+  @IsString()
+  @Length(2, 150, { message: 'Name must be between 2 and 150 characters' })
+  fullName?: string;
+
+  @IsOptional()
+  @IsEmail({}, { message: 'Please provide a valid email address' })
+  email?: string;
+}
+
+export class ChangePasswordDto {
+  @IsNotEmpty({ message: 'Current password is required' })
+  @IsString()
+  currentPassword!: string;
+
+  @IsNotEmpty({ message: 'New password is required' })
+  @IsString()
+  @Length(6, 50, { message: 'New password must be at least 6 characters long' })
+  newPassword!: string;
+}
+
+export class CreateAddressDto {
+  @IsOptional()
+  @IsString()
+  division?: string;
+
+  @IsNotEmpty({ message: 'District is required' })
+  @IsString()
+  district!: string;
+
+  @IsOptional()
+  @IsString()
+  thanaArea?: string;
+
+  @IsNotEmpty({ message: 'Street address is required' })
+  @IsString()
+  @Length(5, 500, { message: 'Please provide a full delivery address' })
+  streetAddress!: string;
+
+  @IsOptional()
+  @IsString()
+  landmark?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  isDefault?: boolean;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(500)
+  courierZoneId?: number;
+}
+
+export class UpdateAddressDto {
+  @IsOptional()
+  @IsString()
+  division?: string;
+
+  @IsOptional()
+  @IsString()
+  district?: string;
+
+  @IsOptional()
+  @IsString()
+  thanaArea?: string;
+
+  @IsOptional()
+  @IsString()
+  @Length(5, 500, { message: 'Please provide a full delivery address' })
+  streetAddress?: string;
+
+  @IsOptional()
+  @IsString()
+  landmark?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  isDefault?: boolean;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(500)
+  courierZoneId?: number;
 }

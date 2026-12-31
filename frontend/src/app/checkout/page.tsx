@@ -14,6 +14,7 @@ import {
   MessageCircle,
 } from 'lucide-react';
 import { useCart } from '@/context/cart-context';
+import { useAuth } from '@/context/auth-context';
 import { CheckoutPaymentSelector } from '@/components/checkout/checkout-payment-selector';
 import { CheckoutOrderSummary } from '@/components/checkout/checkout-order-summary';
 import { CheckoutLoyaltySlider } from '@/components/checkout/checkout-loyalty-slider';
@@ -27,6 +28,7 @@ import { detectDistrictFromAddress, BD_ALL_DISTRICT_OPTIONS } from '@/lib/distri
 export default function CheckoutPage() {
   const router = useRouter();
   const { items, subtotalBdt, discountBdt, clearCart, settings } = useCart();
+  const { user } = useAuth();
 
   // Primary customer form states
   const [fullName, setFullName] = useState('');
@@ -38,6 +40,41 @@ export default function CheckoutPage() {
   const [deliveryNotes, setDeliveryNotes] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<'COD' | 'BKASH' | 'SSLCOMMERZ'>('COD');
   const [loyaltyDiscountBdt, setLoyaltyDiscountBdt] = useState(0);
+
+  // Non-destructive prefill for signed-in clients: only fills fields still empty, runs once per session mount
+  const hasPrefilledFromProfileRef = React.useRef(false);
+  const streetAddressRef = React.useRef(streetAddress);
+  streetAddressRef.current = streetAddress;
+
+  useEffect(() => {
+    if (hasPrefilledFromProfileRef.current || !user) return;
+    hasPrefilledFromProfileRef.current = true;
+
+    if (user.fullName) setFullName((prev) => (prev.trim() ? prev : (user.fullName || '')));
+    if (user.email) setEmail((prev) => (prev.trim() ? prev : (user.email || '')));
+    if (user.phone) setPhone((prev) => (prev.trim() ? prev : user.phone));
+
+    const defaultAddr = user.addresses?.find((a) => a.isDefault) || user.addresses?.[0];
+    if (defaultAddr && !streetAddressRef.current.trim()) {
+      const parts = [defaultAddr.streetAddress];
+      if (
+        defaultAddr.thanaArea &&
+        !defaultAddr.streetAddress.toLowerCase().includes(defaultAddr.thanaArea.toLowerCase())
+      ) {
+        parts.push(defaultAddr.thanaArea);
+      }
+      if (
+        defaultAddr.district &&
+        !parts.join(' ').toLowerCase().includes(defaultAddr.district.toLowerCase())
+      ) {
+        parts.push(defaultAddr.district);
+      }
+      setStreetAddress(parts.join(', '));
+      if (defaultAddr.district) {
+        setIsInsideDhaka(defaultAddr.district.toLowerCase() === 'dhaka');
+      }
+    }
+  }, [user]);
 
   // Submission & UI feedback states
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -153,6 +190,8 @@ export default function CheckoutPage() {
         discountBdt: discountBdt + effectiveLoyaltyDiscount,
         items: items.map((it) => ({
           id: it.id,
+          variantId: it.variantId,
+          productId: it.productId,
           titleEn: it.titleEn,
           volume: it.volume,
           priceBdt: it.priceBdt,
@@ -167,9 +206,14 @@ export default function CheckoutPage() {
       // Dispatch live order to backend with strict 5s client-side timeout (guarantees zero UI freezing)
       const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'https://seyven-beauty-backend.onrender.com/api/v1';
       try {
+        const storedToken = typeof window !== 'undefined' ? localStorage.getItem('seyven_access_token') : null;
+        const dispatchHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (storedToken && !storedToken.startsWith('demo_')) {
+          dispatchHeaders['Authorization'] = `Bearer ${storedToken}`;
+        }
         await fetch(`${apiUrl}/orders/direct`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: dispatchHeaders,
           body: JSON.stringify(successPayload),
           signal: AbortSignal.timeout(5000),
         });
@@ -321,9 +365,14 @@ export default function CheckoutPage() {
           </span>
         </div>
 
-        <div className="flex items-center space-x-1.5 text-[9px] uppercase tracking-wider text-[#C7A97B] font-medium">
-          <Lock className="w-3.5 h-3.5" />
-          <span>CONFIDENTIAL & SECURE</span>
+        <div className="flex items-center space-x-3 text-[9px] uppercase tracking-wider font-medium">
+          {user && (
+            <span className="text-emerald-800 hidden sm:inline">Signed in • Saved to My Orders</span>
+          )}
+          <span className="flex items-center space-x-1.5 text-[#C7A97B]">
+            <Lock className="w-3.5 h-3.5" />
+            <span>CONFIDENTIAL & SECURE</span>
+          </span>
         </div>
       </div>
 

@@ -34,6 +34,7 @@ import { ExportManifestDto, ManifestExportFormat } from './dto/export-manifest.d
 import { PartialDeliveryDto } from './dto/partial-delivery.dto';
 import { RecordRtoExpenseDto } from './dto/record-rto-expense.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { OptionalJwtAuthGuard } from '../auth/guards/optional-jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser, AuthUser } from '../auth/decorators/current-user.decorator';
@@ -114,10 +115,11 @@ export class OrdersController {
   }
 
   @Post('orders/direct')
+  @UseGuards(OptionalJwtAuthGuard)
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Direct customer order placement from storefront checkout' })
   @ApiResponse({ status: 201, description: 'Customer order placed and synced to admin desk' })
-  async createDirectOrder(@Body() body: any, @Req() req: any) {
+  async createDirectOrder(@Body() body: any, @Req() req: any, @CurrentUser() user?: AuthUser) {
     const rawIp =
       req.headers?.['render-client-ip']?.toString().trim() ||
       req.headers?.['cf-connecting-ip']?.toString().trim() ||
@@ -131,6 +133,7 @@ export class OrdersController {
 
     return this.ordersService.createDirectOrder({
       ...body,
+      userId: user?.role === UserRole.CUSTOMER ? user.userId : null,
       clientIp: body.clientIp || rawIp,
       clientUserAgent: body.clientUserAgent || clientUserAgent,
     });

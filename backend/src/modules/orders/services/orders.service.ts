@@ -131,18 +131,22 @@ export class OrdersService {
       const orderSourceEnum = dto.source === 'WHATSAPP' ? OrderSource.WHATSAPP : (dto.source === 'PHONE' ? OrderSource.PHONE : (isManual ? OrderSource.MANUAL_ASSISTED : OrderSource.STOREFRONT));
       const payStatusEnum = (newOrder.paymentMethod === 'COD' && newOrder.totalAmount > 0) ? PaymentStatus.PENDING : PaymentStatus.PAID;
 
+      const isUuidValue = (val?: string) =>
+        typeof val === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val);
+
       const preparedItems = await Promise.all(
         (newOrder.items || []).map(async (it: any) => {
           let variant = null;
-          if (it.sku) {
+          const candidateVariantId = isUuidValue(it.variantId) ? it.variantId : (isUuidValue(it.id) ? it.id : null);
+          if (candidateVariantId) {
             variant = await this.prisma.productVariant.findFirst({
-              where: { sku: it.sku },
+              where: { id: candidateVariantId },
               include: { product: true },
             }).catch(() => null);
           }
-          if (!variant && it.id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(it.id)) {
+          if (!variant && it.sku) {
             variant = await this.prisma.productVariant.findFirst({
-              where: { id: it.id },
+              where: { sku: it.sku },
               include: { product: true },
             }).catch(() => null);
           }
@@ -165,6 +169,7 @@ export class OrdersService {
         data: {
           id: orderUuid,
           orderNumber: orderId,
+          userId: dto.userId || null,
           guestName: newOrder.customerName,
           guestPhone: newOrder.customerPhone,
           shippingAddress: {
@@ -1062,9 +1067,10 @@ export class OrdersService {
 
     // Role-based customer ownership check
     if (requestingUser && requestingUser.role === UserRole.CUSTOMER) {
+      const phoneVariants = this.getCustomerPhoneVariants(requestingUser.phone);
       const isOwner =
         order.userId === requestingUser.userId ||
-        order.guestPhone === PhoneUtils.normalize(requestingUser.phone);
+        phoneVariants.includes(order.guestPhone);
       if (!isOwner) {
         throw new ForbiddenException('Access denied: You can only view your own orders');
       }
@@ -1072,9 +1078,93 @@ export class OrdersService {
 
     return {
       ...order,
+      items: await this.enrichOrderItemsForDisplay(order.items || []),
       allowedNextStatuses: OrderStateMachine.getAllowedNextStates(order.status),
       isTerminal: OrderStateMachine.isTerminal(order.status),
     };
+  }
+
+  /**
+   * Build equivalent phone formats (E.164 and 01XXXXXXXXX) so customer orders
+   * placed before/without login still match their account phone safely.
+   */
+  private getCustomerPhoneVariants(phone?: string): string[] {
+    const variants = new Set<string>();
+    if (phone) variants.add(phone);
+    try {
+      const normalized = PhoneUtils.normalize(phone || '');
+      variants.add(normalized);
+      const local = '0' + normalized.slice(4);
+      variants.add(local);
+      variants.add(normalized.slice(1));
+    } catch {
+      const digits = (phone || '').replace(/\D/g, '');
+      if (digits.length >= 10) variants.add(digits);
+    }
+    return Array.from(variants).filter(Boolean);
+  }
+
+  /**
+   * Read-only enrichment of order line items with variant/product metadata for Reorder.
+   * Never mutates persisted orders or affects pricing.
+   */
+  private async enrichOrderItemsForDisplay(items: any[]) {
+    const variantIds = Array.from(
+      new Set(
+        (items || [])
+          .map((it) => it.variantId)
+          .filter((id) => typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)),
+      ),
+    );
+    const variantMap = new Map<string, any>();
+    if (variantIds.length > 0) {
+      const variants = await this.prisma.productVariant
+        .findMany({
+          where: { id: { in: variantIds } },
+          include: { product: true },
+        })
+        .catch(() => []);
+      for (const v of variants) variantMap.set(v.id, v);
+    }
+
+    return (items || []).map((it: any, idx: number) => {
+      const v = variantMap.get(it.variantId);
+      const product = v?.product;
+      let meta: any = {};
+      if (product?.dermalProtocolEn) {
+        try {
+          meta = JSON.parse(product.dermalProtocolEn);
+        } catch {}
+      }
+      const volume = meta?.volume || (v?.volumeMlG != null ? `${Number(v.volumeMlG)} ml` : '');
+      const image = meta?.imageUrl || (Array.isArray(meta?.images) ? meta.images[0] : '') || '';
+      const isPublished = product ? product.publicationState === 'PUBLISHED' : false;
+      const isAvailable = Boolean(v && v.isActive && isPublished);
+
+      return {
+        ...it,
+        id: it.id || `it-${idx}`,
+        productId: it.productId || product?.id || null,
+        variantId: it.variantId || v?.id || null,
+        sku: it.sku || v?.sku || 'SKU-001',
+        title: it.title || product?.titleEn || 'Formulation',
+        titleEn: product?.titleEn || it.title || 'Formulation',
+        titleBn: product?.titleBn || it.title || '',
+        slug: product?.slug || '',
+        brand: 'SEYVEN',
+        volume,
+        variant: volume || it.variant || 'Standard',
+        quantity: it.quantity || 1,
+        unitPrice: Number(it.unitPriceBdt ?? it.unitPrice ?? 0),
+        priceBdt: Number(it.unitPriceBdt ?? it.priceBdt ?? it.unitPrice ?? 0),
+        currentPriceBdt: v?.priceBdt != null ? Number(v.priceBdt) : undefined,
+        isBundle: Boolean(v?.isBundle),
+        totalPrice: Number(it.lineTotalBdt ?? it.totalPrice ?? 0),
+        image,
+        isActive: Boolean(v?.isActive),
+        isAvailable,
+      };
+    });
   }
 
   /**
@@ -1085,10 +1175,10 @@ export class OrdersService {
 
     // Customer scoping
     if (requestingUser && requestingUser.role === UserRole.CUSTOMER) {
-      const normalizedCustomerPhone = PhoneUtils.normalize(requestingUser.phone);
+      const phoneVariants = this.getCustomerPhoneVariants(requestingUser.phone);
       where.OR = [
         { userId: requestingUser.userId },
-        { guestPhone: normalizedCustomerPhone },
+        ...phoneVariants.map((p) => ({ guestPhone: p })),
       ];
     } else {
       // Admin filters
@@ -1136,12 +1226,22 @@ export class OrdersService {
         }),
       ]);
 
+      const allItems = orders.flatMap((o) => o.items || []);
+      const enrichedAllItems = await this.enrichOrderItemsForDisplay(allItems);
+      const enrichedByOrder = new Map<string, any[]>();
+      for (const enriched of enrichedAllItems) {
+        const key = enriched.orderId;
+        if (!enrichedByOrder.has(key)) enrichedByOrder.set(key, []);
+        enrichedByOrder.get(key)!.push(enriched);
+      }
+
       const formattedDbOrders = orders.map((o) => {
         const addr = typeof o.shippingAddress === 'object' && o.shippingAddress !== null
           ? (o.shippingAddress as any)
           : {};
         return {
           ...o,
+          uuid: o.id,
           id: o.orderNumber || o.id,
           orderNumber: o.orderNumber,
           referenceNo: `ORD-${(o.orderNumber || o.id).slice(-4)}`,
@@ -1179,7 +1279,7 @@ export class OrdersService {
             : (o.status === 'CONFIRMED' || o.status === 'SHIPPED' || o.status === 'DELIVERED' ? 'VERIFIED' : 'PENDING'),
           fraudAnalysis: addr?.fraudAnalysis || null,
           allowedNextStatuses: OrderStateMachine.getAllowedNextStates(o.status),
-          items: (o.items || []).map((it: any, idx: number) => ({
+          items: enrichedByOrder.get(o.id) || (o.items || []).map((it: any, idx: number) => ({
             id: it.id || `it-${idx}`,
             sku: it.sku || 'SKU-001',
             title: it.title || 'Formulation',

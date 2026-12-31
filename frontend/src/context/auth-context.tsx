@@ -3,12 +3,25 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { apiFetch } from '@/lib/api-client';
 
+export interface SavedAddress {
+  id: string;
+  division?: string | null;
+  district: string;
+  thanaArea?: string | null;
+  courierZoneId?: number;
+  streetAddress: string;
+  landmark?: string | null;
+  isDefault?: boolean;
+  createdAt?: string;
+}
+
 export interface UserProfile {
   id: string;
   phone: string;
   fullName?: string | null;
   email?: string | null;
   role: string;
+  addresses?: SavedAddress[];
   loyalty?: {
     isRepeatClient?: boolean;
     lifetimeSpendBdt?: number;

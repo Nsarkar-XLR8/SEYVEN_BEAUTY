@@ -284,8 +284,9 @@ export function ReplacementOrderModal({
     return 'Dhaka City';
   });
 
-  // Auto courier booking toggle
-  const [autoBookPathao, setAutoBookPathao] = useState<boolean>(false);
+  // Auto courier booking toggle (manual control)
+  const [autoBookCourierEnabled, setAutoBookCourierEnabled] = useState<boolean>(false);
+  const [autoBookCourier, setAutoBookCourier] = useState<'Pathao' | 'Steadfast'>('Pathao');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -390,7 +391,7 @@ export function ReplacementOrderModal({
         defectReason,
         agentNotes: combinedNotes,
         initialStatus,
-        autoBookPathao,
+        autoBookCourier: autoBookCourierEnabled ? autoBookCourier : undefined,
       });
 
       if (onSuccess) {
@@ -965,21 +966,48 @@ export function ReplacementOrderModal({
             </div>
           </div>
 
-          {/* Auto Pathao Booking Checkbox */}
-          <label className="flex items-center space-x-2.5 p-3 bg-stone-50 border border-stone-200 rounded-lg cursor-pointer">
-            <input
-              type="checkbox"
-              checked={autoBookPathao}
-              onChange={(e) => setAutoBookPathao(e.target.checked)}
-              className="w-4 h-4 accent-rose-900 rounded"
-            />
-            <div className="text-xs">
-              <span className="font-semibold text-[#1C1917]">Auto-Book with Pathao Express immediately</span>
-              <span className="block text-[10px] text-stone-500 font-mono">
-                Will book with Pathao API at COD: ৳0 with complimentary replacement instruction.
-              </span>
-            </div>
-          </label>
+          {/* Optional Auto Booking (Manual Control) */}
+          <div className="p-3 bg-stone-50 border border-stone-200 rounded-lg space-y-3">
+            <label className="flex items-center space-x-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoBookCourierEnabled}
+                onChange={(e) => setAutoBookCourierEnabled(e.target.checked)}
+                className="w-4 h-4 accent-emerald-800 rounded"
+              />
+              <div className="text-xs">
+                <span className="font-semibold text-[#1C1917]">Auto-book courier immediately (optional)</span>
+                <span className="block text-[10px] text-stone-500 font-mono">
+                  Default is OFF so you keep full manual control. Enable only if you want instant booking now.
+                </span>
+              </div>
+            </label>
+
+            {autoBookCourierEnabled && (
+              <div className="space-y-2">
+                <div className="text-[10px] uppercase tracking-wider font-mono text-[#1C1917]/55">Choose courier (manual selection)</div>
+                <div className="inline-flex rounded-md border border-[#E6DFD5] bg-[#F9F6F0] p-1 font-mono text-xs w-full sm:w-auto">
+                  <button
+                    type="button"
+                    onClick={() => setAutoBookCourier('Pathao')}
+                    className={`px-3 py-1.5 rounded font-semibold transition-colors cursor-pointer flex-1 sm:flex-none ${autoBookCourier === 'Pathao' ? 'bg-rose-900 text-white' : 'text-[#1C1917]/70 hover:text-[#1C1917]'}`}
+                  >
+                    Pathao
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAutoBookCourier('Steadfast')}
+                    className={`px-3 py-1.5 rounded font-semibold transition-colors cursor-pointer flex-1 sm:flex-none ${autoBookCourier === 'Steadfast' ? 'bg-emerald-900 text-white' : 'text-[#1C1917]/70 hover:text-[#1C1917]'}`}
+                  >
+                    Steadfast
+                  </button>
+                </div>
+                <p className="text-[10px] text-stone-500 font-mono">
+                  Will book with {autoBookCourier} at COD: BDT 0 with complimentary replacement instruction.
+                </p>
+              </div>
+            )}
+          </div>
 
           {/* Zero-Charge Financial Summary */}
           <div className="p-3.5 bg-[#1C1917] text-[#F9F6F0] rounded-lg text-xs font-mono space-y-1.5 border border-[#C7A97B]/40">

@@ -1,4 +1,4 @@
-'use client';
+﻿'use client';
 
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import {
@@ -76,7 +76,11 @@ interface AdminContextType {
     orderId: string,
     courier: 'Pathao' | 'Steadfast',
     consignmentId?: string,
-  ) => Promise<{ success: boolean; consignmentId?: string; message?: string }>;
+  ) => Promise<{ success: boolean; consignmentId?: string; message?: string; courier?: 'Pathao' | 'Steadfast'; failover?: boolean }>;
+  smartDispatchCourier: (
+    orderId: string,
+    preferredCourier?: 'Pathao' | 'Steadfast',
+  ) => Promise<{ success: boolean; consignmentId?: string; message?: string; courier?: 'Pathao' | 'Steadfast'; failover?: boolean; primaryError?: string }>;
   addManualOrder: (data: {
     customerName: string;
     customerPhone: string;
@@ -107,7 +111,7 @@ interface AdminContextType {
     defectReason: string;
     agentNotes?: string;
     initialStatus?: 'CONFIRMED' | 'PACKED';
-    autoBookPathao?: boolean;
+    autoBookCourier?: 'Pathao' | 'Steadfast';
   }) => Promise<AdminOrder>;
   refreshOrders: () => Promise<void>;
   syncPathaoOrders: () => Promise<{ success: boolean; scanned?: number; updatedCount?: number; settledCount?: number; message?: string }>;
@@ -1121,7 +1125,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
     orderId: string,
     courier: 'Pathao' | 'Steadfast',
     consignmentId?: string,
-  ): Promise<{ success: boolean; consignmentId?: string; message?: string }> => {
+  ): Promise<{ success: boolean; consignmentId?: string; message?: string; courier?: 'Pathao' | 'Steadfast'; failover?: boolean }> => {
     const apiUrl = API_BASE_URL;
 
     let finalConsignmentId = consignmentId;
@@ -1145,11 +1149,11 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
           trackingUrl = `https://merchant.pathao.com/tracking?consignment_id=${finalConsignmentId}`;
         } else {
           const errMsg = data?.message || 'Failed to book with Pathao';
-          return { success: false, message: Array.isArray(errMsg) ? errMsg.join(', ') : String(errMsg) };
+          return { success: false, courier, failover: false, message: Array.isArray(errMsg) ? errMsg.join(', ') : String(errMsg) };
         }
       } catch (err: any) {
         console.error('Error calling Pathao booking API:', err);
-        return { success: false, message: err?.message || 'Network error reaching Pathao API' };
+        return { success: false, courier, failover: false, message: err?.message || 'Network error reaching Pathao API' };
       }
     } else if (courier === 'Steadfast' && !consignmentId) {
       try {
@@ -1167,11 +1171,11 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
           trackingUrl = `https://steadfast.com.bd/tracking/${finalConsignmentId}`;
         } else {
           const errMsg = data?.message || 'Failed to book with Steadfast';
-          return { success: false, message: Array.isArray(errMsg) ? errMsg.join(', ') : String(errMsg) };
+          return { success: false, courier, failover: false, message: Array.isArray(errMsg) ? errMsg.join(', ') : String(errMsg) };
         }
       } catch (err: any) {
         console.error('Error calling Steadfast booking API:', err);
-        return { success: false, message: err?.message || 'Network error reaching Steadfast API' };
+        return { success: false, courier, failover: false, message: err?.message || 'Network error reaching Steadfast API' };
       }
     }
 
@@ -1199,6 +1203,8 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
         return {
           success: false,
           consignmentId: finalConsignmentId,
+          courier,
+          failover: false,
           message: Array.isArray(rawMsg) ? rawMsg.join(', ') : String(rawMsg),
         };
       }
@@ -1206,6 +1212,8 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
       return {
         success: false,
         consignmentId: finalConsignmentId,
+        courier,
+        failover: false,
         message: err?.message || 'Network error while saving consignment to order.',
       };
     }
@@ -1231,8 +1239,80 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
     return {
       success: true,
       consignmentId: finalConsignmentId,
+      courier,
+      failover: false,
       message: `Consignment booked with ${courier} (#${finalConsignmentId})`,
     };
+  };
+
+  const smartDispatchCourier = async (
+    orderId: string,
+    preferredCourier: 'Pathao' | 'Steadfast' = 'Pathao',
+  ): Promise<{ success: boolean; consignmentId?: string; message?: string; courier?: 'Pathao' | 'Steadfast'; failover?: boolean; primaryError?: string }> => {
+    const apiUrl = API_BASE_URL;
+    try {
+      const res = await adminFetch(`${apiUrl}/courier/dispatch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ orderId, preferredCourier: preferredCourier.toUpperCase() }),
+      }, handleUnauthorized);
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        const errMsg = data?.message || `Smart dispatch failed (HTTP ${res.status})`;
+        return {
+          success: false,
+          courier: preferredCourier,
+          failover: false,
+          message: Array.isArray(errMsg) ? errMsg.join(', ') : String(errMsg),
+        };
+      }
+
+      const bookedCourier = (String(data.courier || preferredCourier).toUpperCase() === 'STEADFAST' ? 'Steadfast' : 'Pathao') as 'Pathao' | 'Steadfast';
+      const consignmentId = data.consignmentId ? String(data.consignmentId) : undefined;
+      const trackingUrl =
+        data?.data?.trackingUrl ||
+        (bookedCourier === 'Pathao'
+          ? `https://merchant.pathao.com/tracking?consignment_id=${consignmentId || ''}`
+          : `https://steadfast.com.bd/tracking/${consignmentId || ''}`);
+
+      setOrders((prev) => {
+        const updated = prev.map((o) =>
+          o.id === orderId
+            ? {
+                ...o,
+                courier: bookedCourier,
+                courierProvider: bookedCourier.toUpperCase(),
+                consignmentId: consignmentId || o.consignmentId,
+                status: 'SHIPPED' as OrderStatus,
+                courierTrackingUrl: trackingUrl,
+                updatedAt: new Date().toISOString(),
+              }
+            : o
+        );
+        safeStorageSet(STORAGE_KEYS.ORDERS, JSON.stringify(updated));
+        return updated;
+      });
+
+      const failover = !!data.failover;
+      return {
+        success: true,
+        consignmentId,
+        courier: bookedCourier,
+        failover,
+        primaryError: data.primaryError,
+        message: failover
+          ? `Failover used: booked with ${bookedCourier} (#${consignmentId || 'N/A'}) after ${preferredCourier} failed.${data.primaryError ? ` Reason: ${data.primaryError}` : ''}`
+          : `Consignment booked with ${bookedCourier} (#${consignmentId || 'N/A'}) via smart dispatch.`,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        courier: preferredCourier,
+        failover: false,
+        message: err?.message || 'Network error reaching smart dispatch API',
+      };
+    }
   };
 
   const addManualOrder = async (data: {
@@ -1334,7 +1414,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
     defectReason: string;
     agentNotes?: string;
     initialStatus?: 'CONFIRMED' | 'PACKED';
-    autoBookPathao?: boolean;
+    autoBookCourier?: 'Pathao' | 'Steadfast';
   }): Promise<AdminOrder> => {
     const now = new Date();
     const cleanParentId = data.sourceOrderId.replace(/-REP(\d*)$/i, '');
@@ -1435,11 +1515,11 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
       handleUnauthorized,
     ).catch(() => {});
 
-    if (data.autoBookPathao) {
+    if (data.autoBookCourier) {
       try {
-        await assignCourier(replacementId, 'Pathao');
+        await assignCourier(replacementId, data.autoBookCourier);
       } catch (e) {
-        console.error('Auto-Pathao booking error for replacement:', e);
+        console.error(`Auto-booking error for replacement (${data.autoBookCourier}):`, e);
       }
     }
 
@@ -1664,7 +1744,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
           return {
             ...p,
             priceBdt: newPriceBdt,
-            priceRangeBdt: `৳${Number(newPriceBdt).toLocaleString()}`,
+            priceRangeBdt: `à§³${Number(newPriceBdt).toLocaleString()}`,
           };
         }
         return p;
@@ -1813,6 +1893,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
         syncCourierReturns,
         updateCODVerification,
         assignCourier,
+        smartDispatchCourier,
         addManualOrder,
         createReplacementOrder,
         refreshOrders,
@@ -1857,3 +1938,4 @@ export function useAdmin() {
   }
   return context;
 }
+

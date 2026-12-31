@@ -26,15 +26,24 @@ import { AdminOrder } from '@/types/admin';
 import { formatBdt } from '@/lib/formatters';
 
 export default function AdminDispatchDeskPage() {
-  const { orders, assignCourier, updateOrderStatus } = useAdmin();
+  const { orders, assignCourier, smartDispatchCourier, updateOrderStatus } = useAdmin();
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [selectedCourier, setSelectedCourier] = useState<'Pathao' | 'Steadfast'>('Pathao');
+  const [selectedCourier, setSelectedCourier] = useState<'Pathao' | 'Steadfast'>(() => {
+    if (typeof window === 'undefined') return 'Pathao';
+    const saved = window.localStorage.getItem('seyven_dispatch_preferred_courier_v1');
+    return saved === 'Steadfast' ? 'Steadfast' : 'Pathao';
+  });
+  const [dispatchMode, setDispatchMode] = useState<'MANUAL' | 'AUTO_FAILOVER'>(() => {
+    if (typeof window === 'undefined') return 'MANUAL';
+    const saved = window.localStorage.getItem('seyven_dispatch_mode_v1');
+    return saved === 'AUTO_FAILOVER' ? 'AUTO_FAILOVER' : 'MANUAL';
+  });
   const [isBookingId, setIsBookingId] = useState<string | null>(null);
 
   // Manual Consignment Attachment State (for orders booked externally)
   const [attachModalOrderId, setAttachModalOrderId] = useState<string | null>(null);
-  const [manualCourier, setManualCourier] = useState<'Pathao' | 'Steadfast'>('Pathao');
+  const [manualCourier, setManualCourier] = useState<'Pathao' | 'Steadfast'>(selectedCourier);
   const [manualConsignmentId, setManualConsignmentId] = useState('');
   const [isSavingManual, setIsSavingManual] = useState(false);
 
@@ -50,17 +59,45 @@ export default function AdminDispatchDeskPage() {
     setTimeout(() => setToastMessage(null), 4500);
   };
 
+  const persistDispatchPrefs = (mode: 'MANUAL' | 'AUTO_FAILOVER', courier: 'Pathao' | 'Steadfast') => {
+    if (typeof window === 'undefined') return;
+    window.localStorage.setItem('seyven_dispatch_mode_v1', mode);
+    window.localStorage.setItem('seyven_dispatch_preferred_courier_v1', courier);
+  };
+
+  const handleSelectCourier = (courier: 'Pathao' | 'Steadfast') => {
+    setSelectedCourier(courier);
+    persistDispatchPrefs(dispatchMode, courier);
+  };
+
+  const handleSelectMode = (mode: 'MANUAL' | 'AUTO_FAILOVER') => {
+    setDispatchMode(mode);
+    persistDispatchPrefs(mode, selectedCourier);
+  };
+
   const handleBookConsignment = async (order: AdminOrder) => {
     setIsBookingId(order.id);
     try {
-      const res = await assignCourier(order.id, selectedCourier);
+      const res = dispatchMode === 'AUTO_FAILOVER'
+        ? await smartDispatchCourier(order.id, selectedCourier)
+        : await assignCourier(order.id, selectedCourier);
+
       if (res && !res.success) {
-        showToast(`⚠️ ${res.message || 'Booking failed'}`);
+        showToast(`Error: ${res.message || 'Booking failed'}`);
       } else {
-        showToast(`✅ ${selectedCourier} Consignment Booked: #${res?.consignmentId || ''}`);
+        const bookedCourier = res?.courier || selectedCourier;
+        if (dispatchMode === 'AUTO_FAILOVER') {
+          if (res?.failover) {
+            showToast(`Auto-failover used: ${selectedCourier} failed, booked with ${bookedCourier} (#${res?.consignmentId || 'N/A'}).`);
+          } else {
+            showToast(`Smart dispatch booked with ${bookedCourier} (#${res?.consignmentId || 'N/A'}).`);
+          }
+        } else {
+          showToast(`Manual booking: ${bookedCourier} consignment booked (#${res?.consignmentId || 'N/A'}).`);
+        }
       }
     } catch (err: any) {
-      showToast(`⚠️ Booking Error: ${err?.message || 'Failed'}`);
+      showToast(`Error: ${err?.message || 'Booking failed'}`);
     } finally {
       setIsBookingId(null);
     }
@@ -150,46 +187,80 @@ export default function AdminDispatchDeskPage() {
       </div>
 
       {/* Primary Carrier Selection Banner */}
-      <div className="p-4 bg-white border border-[#E6DFD5] rounded-lg shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-center space-x-3">
-          <div className="w-9 h-9 rounded bg-[#F9F6F0] border border-[#E6DFD5] flex items-center justify-center text-[#C7A97B]">
-            <Truck className="w-4 h-4" />
+      <div className="p-4 bg-white border border-[#E6DFD5] rounded-lg shadow-xs flex flex-col gap-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-center space-x-3">
+            <div className="w-9 h-9 rounded bg-[#F9F6F0] border border-[#E6DFD5] flex items-center justify-center text-[#C7A97B]">
+              <Truck className="w-4 h-4" />
+            </div>
+            <div>
+              <div className="text-xs font-bold uppercase tracking-wider text-[#1C1917]">
+                Dispatch Control (Manual First)
+              </div>
+              <div className="text-[11px] text-[#1C1917]/60">
+                {dispatchMode === 'MANUAL'
+                  ? `Manual mode: only ${selectedCourier} will be used when you click book.`
+                  : `Auto-failover mode: tries ${selectedCourier} first, then uses the other courier only if booking fails.`}
+              </div>
+            </div>
           </div>
-          <div>
-            <div className="text-xs font-bold uppercase tracking-wider text-[#1C1917]">
-              Selected Carrier for Booking:
-            </div>
-            <div className="text-[11px] text-[#1C1917]/60">
-              Switching courier here updates the active booking target button below.
-            </div>
+
+          <div className="inline-flex rounded-md border border-[#E6DFD5] bg-[#F9F6F0] p-1 font-mono text-xs w-full sm:w-auto">
+            <button
+              type="button"
+              onClick={() => handleSelectMode('MANUAL')}
+              className={`px-3 py-1.5 rounded font-semibold transition-colors cursor-pointer flex-1 sm:flex-none ${
+                dispatchMode === 'MANUAL'
+                  ? 'bg-[#1C1917] text-[#F9F6F0]'
+                  : 'text-[#1C1917]/70 hover:text-[#1C1917]'
+              }`}
+            >
+              Manual (100% Control)
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectMode('AUTO_FAILOVER')}
+              className={`px-3 py-1.5 rounded font-semibold transition-colors cursor-pointer flex-1 sm:flex-none ${
+                dispatchMode === 'AUTO_FAILOVER'
+                  ? 'bg-[#C7A97B] text-[#1C1917]'
+                  : 'text-[#1C1917]/70 hover:text-[#1C1917]'
+              }`}
+            >
+              Auto Failover (Optional)
+            </button>
           </div>
         </div>
 
-        <div className="inline-flex rounded-md border border-[#E6DFD5] bg-[#F9F6F0] p-1 font-mono text-xs">
-          <button
-            type="button"
-            onClick={() => setSelectedCourier('Pathao')}
-            className={`px-4 py-1.5 rounded font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
-              selectedCourier === 'Pathao'
-                ? 'bg-rose-900 text-white shadow-xs'
-                : 'text-[#1C1917]/70 hover:text-[#1C1917]'
-            }`}
-          >
-            <span className="w-2 h-2 rounded-full bg-rose-400" />
-            <span>Pathao Express</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setSelectedCourier('Steadfast')}
-            className={`px-4 py-1.5 rounded font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
-              selectedCourier === 'Steadfast'
-                ? 'bg-emerald-900 text-white shadow-xs'
-                : 'text-[#1C1917]/70 hover:text-[#1C1917]'
-            }`}
-          >
-            <span className="w-2 h-2 rounded-full bg-emerald-400" />
-            <span>Steadfast Courier</span>
-          </button>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="text-[11px] font-mono text-[#1C1917]/55">
+            {dispatchMode === 'MANUAL' ? 'Selected courier (manual booking only):' : 'Preferred courier (auto-failover first try):'}
+          </div>
+          <div className="inline-flex rounded-md border border-[#E6DFD5] bg-[#F9F6F0] p-1 font-mono text-xs w-full sm:w-auto">
+            <button
+              type="button"
+              onClick={() => handleSelectCourier('Pathao')}
+              className={`px-4 py-1.5 rounded font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer flex-1 sm:flex-none ${
+                selectedCourier === 'Pathao'
+                  ? 'bg-rose-900 text-white shadow-xs'
+                  : 'text-[#1C1917]/70 hover:text-[#1C1917]'
+              }`}
+            >
+              <span className="w-2 h-2 rounded-full bg-rose-400" />
+              <span>Pathao Express</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectCourier('Steadfast')}
+              className={`px-4 py-1.5 rounded font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer flex-1 sm:flex-none ${
+                selectedCourier === 'Steadfast'
+                  ? 'bg-emerald-900 text-white shadow-xs'
+                  : 'text-[#1C1917]/70 hover:text-[#1C1917]'
+              }`}
+            >
+              <span className="w-2 h-2 rounded-full bg-emerald-400" />
+              <span>Steadfast Courier</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -332,7 +403,7 @@ export default function AdminDispatchDeskPage() {
                             <span>Attach Tracking ID</span>
                           </button>
 
-                          {/* 1-Click Automated API Booking Button */}
+                          {/* 1-Click Booking Button (Manual or Optional Auto-Failover) */}
                           <button
                             type="button"
                             disabled={isBookingId === order.id}
@@ -348,8 +419,8 @@ export default function AdminDispatchDeskPage() {
                             <Send className={`w-3.5 h-3.5 text-[#C7A97B] ${isBookingId === order.id ? 'animate-pulse' : ''}`} />
                             <span>
                               {isBookingId === order.id
-                                ? `Connecting ${selectedCourier}...`
-                                : `Book with ${selectedCourier}`}
+                                ? (dispatchMode === 'AUTO_FAILOVER' ? `Dispatching (${selectedCourier} first)...` : `Connecting ${selectedCourier}...`)
+                                : (dispatchMode === 'AUTO_FAILOVER' ? `Auto Dispatch (${selectedCourier} first)` : `Book with ${selectedCourier}`)}
                             </span>
                           </button>
                         </div>
